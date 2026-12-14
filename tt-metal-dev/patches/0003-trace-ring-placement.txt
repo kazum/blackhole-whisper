@@ -1,0 +1,201 @@
+0003-trace-ring-placement: place a trace's kernel configs in the kernel-config ring so that no program waits for the
+program launched just before it (TT_METAL_TRACE_RING_PLACEMENT, off by default)
+
+Applies to tt-metal 81a4413 + 0002-trace-preload-first-config (git apply, on top of 0002's tree). Host library
+only; no firmware, kernel or trace-buffer-format change. The stall logic of the trace allocator is not changed: only
+the offsets at which regions are placed are chosen differently. With the option unset the placement is the stock
+one (the new code is not reached). SimpleTraceAllocator is unchanged on main as of 2026-12-14 (see "Porting").
+
+
+1. Motivation
+
+While a trace runs, the dispatcher writes program i's kernel config (runtime args, CB/semaphore config, binaries)
+into each worker's kernel-config ring (70,704 B on a Blackhole Tensix core) while earlier programs still run. When
+SimpleTraceAllocator places one of program i's regions over a region still used by program i-1, program i's config
+can only be written after program i-1 has finished: the launch of program i is not hidden. For a decoder loop with
+~32 KB binaries per program this costs about 3.1 us per such wait (measured with dispatcher timestamps; waits on
+programs further back are hidden by the programs in between).
+
+The stock allocator places greedily, one program at a time: non-binary regions top-down; a binary bottom-up if the
+same program comes back later in the trace, else top-down; among the candidates it picks the one with the lowest
+eviction cost plus a stall penalty of 2^(7 - distance). It never looks at the next program. In the measured decoder
+loop (Whisper large-v3-turbo, 5 programs per token step: four layer groups with 31-35 KB binaries and a vocabulary
+projection with a 10 KB binary; k token steps per trace = 5k programs; two consecutive programs fit in the ring
+together, three do not) the stock placement makes the following number of programs per replay wait for the program
+just before them (host port of the allocator, nominal sizes):
+
+  k                      1   2   3   4   5   6   7   8
+  no pad                 1   2   2   6   8  11  14  17
+  loop's default pads    0   0   5   8  10  14  17  20      (pads: L1 non-binary +640 B, vp +1088 B)
+  pads + 0002 reserve    1   2   5   8  10  12  15  13
+
+The loop's pads were found by hand to make k = 1 and 2 wait-free; they break when a program's size changes by a few
+hundred bytes, and no pad makes k >= 3 wait-free. Under the same sizes, the policy below gives 0 waits for every k.
+
+
+2. Design
+
+New: enum SimpleTraceAllocator::PlacementPolicy { Stock, AvoidPreviousWait }, a last parameter of
+allocate_trace_programs (default Stock). FDMeshCommandQueue::record_end passes AvoidPreviousWait when
+TT_METAL_TRACE_RING_PLACEMENT is non-zero and logs one line per trace ("trace of N programs: X placed away from the
+stock choice, Y wait for the program just before"). Only Tensix regions are planned; other core types, and
+everything when the option is unset, take the stock path.
+
+RegionAllocator::allocate_region gets an optional forced address. A forced address is evaluated with the same
+evaluate() lambda as every stock candidate (same eviction, same sync index, same reservation check); if it is not a
+valid placement the stock walk is used. The caller then issues the stall exactly as before, from the sync indices
+allocate_region returns. So the planner can only choose WHERE regions go; whether a stall is issued, and on which
+program, follows from the placement by the unchanged code.
+
+Per Tensix program, plan_tensix_placement scores a placement (non-binary offset, binary offset) lexicographically:
+  1. does the program wait for the program launched just before it?
+  2. boxed in: after it, is there no anchored free run (a run of free or stale space that touches a ring end or a
+     reserved region, outside this program's regions) large enough for the next program's non-binary config plus
+     its binary (unless that binary is cached)?
+  3. with 0002's steering, for the trace's last program: does it overlap the first program's binary? (Keeping it
+     free lets 0002 write the first program's binary before the replay barrier too: "full" mode.)
+  4. the stock stall badness 2^(7 - distance);
+  5. binary bytes sent (0 when a cached binary is reused).
+The stock choice is simulated first and kept when it passes 1 and 3 and either passes 2, or the next program still
+has a placement (stock or candidate) passing 1 and 2 (one step of look-ahead). Otherwise the candidates are scored and
+the best is taken (ties: stock, then ascending address). Candidates are the "touching" offsets of each region: 0,
+ring end - size, and directly below / above every live region; binary candidates are computed on the state after
+the non-binary candidate is placed. Candidates whose binary does not fit (the caller would reset the ring) are
+skipped; a stock choice whose binary does not fit is replaced by any candidate that fits. If no candidate fits, the
+stock choice is used, including its reset path: nothing fits = stock behaviour.
+
+Why this is wait-free when consecutive programs fit: if program i leaves an anchored run large enough for program
+i+1, program i+1 can be placed as one block against the anchor (non-binary at the anchor, binary next to it; both
+offsets are candidates). That block overlaps nothing of program i, so it does not wait for i (1 passes), and if
+programs i+1 and i+2 fit together between two anchors it leaves an anchored run for i+2 (2 passes). Keeping a stock
+choice also keeps such a placement available (checked one step ahead). Hence, when every two consecutive programs
+fit between the anchors and no binary is reused from the cache, no program waits for the one just before it. This is
+the guarantee; a reused cached binary is a fixed region outside it (the policy still scores it, it just cannot
+promise).
+
+Cost: one simulated placement per program when the stock choice passes 1 and 2; otherwise up to C^2 simulations
+for the look-ahead or the search, C = 2 * live regions + 2 (at most ~9 programs' regions are live), each O(live
+regions). Capture only; replay is unaffected. Measured: random 2000-program trace, stock 1.8 ms, policy 32-34 ms
+(16 us per program); the decoder traces (5-20 programs) are below 1 ms.
+
+Files:
+  tt_metal/impl/dispatch/simple_trace_allocator.hpp / .cpp: PlacementPolicy, TensixRequest / TensixPlacement /
+    PlacementScore, simulate_tensix_placement, candidate_tensix_placements, plan_tensix_placement,
+    RegionAllocator::candidate_addresses / largest_anchored_free_run / largest_free_run, forced address in
+    allocate_region, counters num_replaced_programs / num_waits_on_previous. The main loop builds a request per
+    Tensix program (sizes, next program on the sub-device, launch-window sync) and passes the planned offsets to
+    the existing allocate_region calls; the reset retry stays unforced. Two constants are hoisted out of the loop
+    (max_queued_programs, binary_top_down), unchanged in value.
+  tt_metal/llrt/rtoptions.hpp / .cpp: TT_METAL_TRACE_RING_PLACEMENT (uint, default 0).
+  tt_metal/distributed/fd_mesh_command_queue.cpp: passes the policy, logs the counts.
+  tests/.../dispatch_util/test_simple_trace_allocator.cpp: tests below.
+command_list.cpp (the other caller) keeps the default (Stock).
+
+
+3. Invariants
+
+1. Stall logic unchanged: allocate_region's sync computation, the launch-window sync on program i-7, the
+   stale-region deletion, the reset path and the stall emission are the stock code. A forced address goes through the
+   same evaluate() as any stock candidate. Test RingPlacementStallsCoverRandomTraces replays 300 random traces and
+   checks, with an independent oracle, that every overlap with a region of an earlier, possibly still running
+   program is covered by a stall (also for the stock policy).
+2. Option off = stock: placement defaults to Stock; plan_tensix is false, no forced address is passed, the
+   counters are not logged. Device runs with the option unset reproduce the unmodified build (section 4).
+3. 0002's reservation is honoured: a forced address that overlaps a reserved region is rejected by evaluate() like
+   any candidate (test CPU_ForcedAddressRespectsReservation); anchored runs end at reserved regions.
+4. The policy never made a trace wait more than stock in any test: 4,500 random traces (seeds 3, 5, 11) in the
+   host port, and the device decoder traces. This is observed, not enforced.
+
+
+4. Test results (Blackhole p150b, one card, 81a4413 + 0002 + this patch; A = unmodified build; off = this build,
+option unset; on = TT_METAL_TRACE_RING_PLACEMENT=1; "9" = TT_METAL_TRACE_PRELOAD_FIRST=9 (0002 with reservation))
+
+Unit tests (unit_tests_dispatch --gtest_filter='*SimpleTraceAllocator*', built with TT_METAL_BUILD_TESTS=ON):
+59 of 59 pass (after the correction of 0002's test FirstProgramPreloadLastProgramOverlapsWithoutSteering on
+2026-12-14; its trace now has 8 programs, see 0002). New tests:
+  CPU_ForcedAddressEvaluatedLikeAnyCandidate, CPU_ForcedAddressInvalidFallsBackToStock,
+  CPU_ForcedAddressRespectsReservation, CPU_CandidateAddresses, CPU_LargestAnchoredFreeRun,
+  RingPlacementTokenStepWaitFree (decoder sizes, k = 1..8, steering None / Reserve: policy 0 waits; stock > 0 at
+    k = 3; with Reserve the preload stays possible, and full preload for even k),
+  RingPlacementRobustToSizeChanges (200 random size perturbations of +-1024 B, k <= 4: 0 waits whenever
+    consecutive programs fit),
+  RingPlacementStallsCoverRandomTraces, RingPlacementKeepsStockWhenNothingWaits, RingPlacementCaptureCost.
+The test placements match the host port program for program (32 traces compared, 0 differ).
+
+Host port (Python, same algorithm, checked against the C++ on the test traces), waits for the program just before
+per replay. Nominal sizes: policy 0 for k = 1..8, ja and en, pads on / off, with and without 0002's reservation;
+with the reservation the non-binary preload stays possible for all k and is full for even k:
+  reserve, pads     stock   1N  2N  5F  8F 10F 12F 15F 13N
+                    policy  0N  0F  0N  0F  0N  0F  0N  0F
+Robustness, all 10 sizes moved independently by a random multiple of 16 B in -1024..+1024 (300 samples per
+language), cases where every two consecutive programs fit: policy 0 waits for every k = 1..8, every config (stock:
+0.4-0.9 mean waits per replay at k = 1, 17.7-18.6 at k = 8). In the 0-11 % of samples where some pair does not fit
+(1 % without, 7-11 % with the reservation), the policy has at most 2k - 1 waits per replay (stock up to 24 at k = 8).
+One size at a time over -1024..+1024 B in 16-B steps (2 x 1,290 cases, every pair fits): policy 0 waits for every
+k and config; stock 0.3-1.0 waits per replay at k = 1, 17-19 at k = 8.
+Random traces (1,500 per seed; ring 4 KB / 16 KB / 70,704 B, mixed sizes, reused programs, half with 0002's
+reservation): waits on the previous program, stock 226 / 311 / 253, policy 11 / 16 / 9 (seeds 3 / 5 / 11);
+binary bytes +0.2-1.3 %; 115-124 traces placed differently per seed, none with more waits.
+
+Decoder loop (gapx), us per token, mean of 2 runs (each the median of 6 x 48 tokens), k = token steps per trace,
+pads = the loop's default pads, nopad = DL_CFG_PAD=0 VP_CFG_PAD=0. Final build:
+  ja           k1      k2      k3      k4
+  A pads       143.41  139.68  143.62  144.03
+  A nopad      146.33  143.09  140.50  142.44     (batch 2)
+  off pads     143.05  139.94  143.23  143.82
+  off nopad    145.76  142.46  139.95  141.92     (batch 2, 1 run)
+  on pads      142.87  139.51  139.25  138.32
+  on nopad     143.06  139.55  138.78  138.18
+  off 9 pads   142.76  141.51  141.85  142.80     (batch 2, 1 run)
+  on 9 pads    139.27  136.77  137.69  136.90
+  on 9 nopad   138.82  136.66  137.72  136.89
+  en
+  A pads       177.05  173.38  177.56  177.93
+  A nopad      180.12  176.86  174.54  176.20     (batch 2)
+  off pads     177.19  173.53  177.17  177.72
+  on pads      176.93  173.56  173.10  172.19
+  on nopad     177.26  173.88  173.20  172.49
+  on 9 pads    173.41  171.09  171.47  170.79
+  on 9 nopad   172.91  170.95  171.80  170.80
+With the option on every decoder trace logged 0 programs waiting for the one just before. off equals A within
+run-to-run noise (+-0.4). Without 0002, the policy makes k3 and k4 wait-free (ja -4.4 / -5.7 us/token vs A pads)
+and removes the pad dependence; k1/k2 were already wait-free with the hand pads, so they do not change. With 0002
+(option 9) the policy keeps the first program's preload possible at every k and the binary preload ("full") at even
+k: k2 136.7 vs A pads 139.7 (ja, -3.0 us/token), 171.0 vs 173.4 (en, -2.4).
+
+Full pipeline (120 clips per language, decoder loop runs the k2 trace with the default pads, tokens read by
+polling; A = unmodified build, B = this build with TT_METAL_TRACE_RING_PLACEMENT=1 TT_METAL_TRACE_PRELOAD_FIRST=9;
+alternated A B A B A B): token ids identical to the reference on 120/120 clips in every run (ja and en, 12 runs).
+  ja  loop median per utterance  A 6.579 / 6.591 / 6.591 ms   B 6.470 / 6.446 / 6.470 ms   (-0.13 ms)
+      us per token (DONE line)   A 139.57 / 139.70 / 139.68   B 137.12 / 136.63 / 137.12   (-2.70)
+  en  loop median per utterance  A 4.235 / 4.232 / 4.218 ms   B 4.178 / 4.166 / 4.163 ms   (-0.06 ms)
+      us per token (DONE line)   A 175.22 / 175.13 / 175.35   B 172.59 / 172.95 / 173.10   (-2.35)
+The other stages are unchanged within noise. The card passed a health check after every pair of runs.
+
+
+5. Limitations
+
+- The guarantee needs every two consecutive programs to fit in the ring between the anchors (with 0002's
+  reservation: in the ring minus the first program's non-binary region). A reused cached binary is a fixed region;
+  traces with cached binaries are scored, not guaranteed.
+- Only Tensix regions are planned; active-ethernet / idle-ethernet rings keep the stock placement.
+- One step of look-ahead; a trace can still box itself in two programs ahead, or be outside the guarantee (random
+  traces: 9-16 waits in 1,500 traces, vs 226-311 with stock).
+- Capture cost: ~16 us per program in the worst case (2000-program random trace: 33 ms vs 1.8 ms).
+- Measured on one card and one workload (decoder loop); the random-trace results are from the host port.
+
+
+6. Open questions
+
+- Should this be the default? It never added a wait in any test, costs capture time only, and makes hand-tuned
+  pads unnecessary for this loop.
+- Should the first program's binary be reserved too (0002, open question 3)? With this patch the trace's last
+  program avoids it when it costs nothing more important, which gives the full preload for even k here.
+
+
+7. Porting
+
+simple_trace_allocator.cpp / .hpp on tt-metal main are byte-identical to 81a4413 (last commits on the file:
+ef9610541c 2026-08-13, a6d60da367, 90c914ef25), so the patch applies to main on top of 0002. It uses 0002's
+reservation fields (pin_region / reserve) and FirstProgramSteering; without 0002, drop the pin/reserve fields of
+TensixRequest and the avoid_region (3 hunks).

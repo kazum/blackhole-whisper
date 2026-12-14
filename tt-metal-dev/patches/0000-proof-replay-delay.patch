@@ -1,0 +1,17 @@
+--- tt_metal/impl/dispatch/kernels/cq_dispatch_subordinate.cpp	2026-12-13 16:09:27.519771072 +0900
++++ tt_metal/impl/dispatch/kernels/cq_dispatch_subordinate.cpp	2026-12-13 16:17:11.552088553 +0900
+@@ -656,6 +656,14 @@
+ #if !DEVICE_PRINT_DISPATCH_ENABLED
+         wait_for_workers(wait_count, wait_stream);
+ #endif
++        // [tm proof patch] a deliberate, harmless delay of 2,700 wall-clock ticks (2 us) between "all workers done"
++        // and the go multicast, for trace replays only (go signal RUN_MSG_REPLAY_TRACE). Not for upstream.
++        if ((go_signal_value >> 24) == RUN_MSG_REPLAY_TRACE) {
++            volatile uint32_t* const tm_clk = reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
++            const uint32_t tm_t0 = tm_clk[0];
++            while (tm_clk[0] - tm_t0 < 2700) {
++            }
++        }
+         issue_go_signal_mcast_noc_write();
+     } else {
+         wait_for_workers(wait_count, wait_stream);

@@ -1,0 +1,1121 @@
+diff --git a/tests/tt_metal/tt_metal/dispatch/dispatch_util/test_simple_trace_allocator.cpp b/tests/tt_metal/tt_metal/dispatch/dispatch_util/test_simple_trace_allocator.cpp
+index c166c22..6f93432 100644
+--- a/tests/tt_metal/tt_metal/dispatch/dispatch_util/test_simple_trace_allocator.cpp
++++ b/tests/tt_metal/tt_metal/dispatch/dispatch_util/test_simple_trace_allocator.cpp
+@@ -4,6 +4,11 @@
+ 
+ #include <gtest/gtest.h>
+ 
++#include <array>
++#include <chrono>
++#include <iostream>
++#include <random>
++
+ #include "tt_metal/impl/dispatch/simple_trace_allocator.hpp"
+ #include "tt_metal/impl/trace/trace_node.hpp"
+ #include "tests/tt_metal/tt_metal/common/mesh_dispatch_fixture.hpp"
+@@ -45,6 +50,11 @@ protected:
+         alloc.regions_[addr] = {.trace_idx = trace_idx, .data_type = data_type, .size = size, .program_id = program_id};
+     }
+ 
++    static void reserve_region(RegionAllocator& alloc, uint32_t addr) {
++        alloc.regions_.at(addr).pinned = true;
++        alloc.regions_.at(addr).reserved = true;
++    }
++
+     std::vector<ExtraData> extra_data_;
+ };
+ // NOLINTEND(cppcoreguidelines-virtual-class-destructor)
+@@ -192,6 +202,77 @@ protected:
+         allocator.extra_data_.resize(trace_nodes.size());
+         allocator.allocate_trace_programs_on_subdevice(hal_, trace_node_ptrs, sub_device_id);
+     }
++
++    // TT_METAL_TRACE_RING_PLACEMENT tests: Tensix ring regions of one program after allocation.
++    struct Placed {
++        uint32_t nonbinary_addr, nonbinary_size, binary_addr, binary_size;
++        bool send_binary;
++    };
++    static std::vector<Placed> placed_tensix(
++        const std::vector<TraceNode>& trace_nodes,
++        const std::vector<std::pair<uint32_t, uint32_t>>& sizes,
++        uint32_t tensix_index,
++        uint32_t ring_start) {
++        std::vector<Placed> out;
++        for (size_t i = 0; i < trace_nodes.size(); i++) {
++            const auto& md = trace_nodes[i].dispatch_metadata;
++            out.push_back(
++                {md.nonbinary_kernel_config_addrs[tensix_index].addr - ring_start,
++                 sizes[i].first,
++                 md.binary_kernel_config_addrs[tensix_index].addr - ring_start,
++                 sizes[i].second,
++                 md.send_binary});
++        }
++        return out;
++    }
++
++    // Number of programs (one worker each) whose stall waits for the program launched just before.
++    static uint32_t waits_on_previous(const std::vector<TraceNode>& trace_nodes) {
++        uint32_t waits = 0;
++        for (size_t i = 1; i < trace_nodes.size(); i++) {
++            const auto& md = trace_nodes[i].dispatch_metadata;
++            if ((md.stall_first || md.stall_before_program) && md.sync_count == i) {
++                waits++;
++            }
++        }
++        return waits;
++    }
++
++    // Independent safety check (programs with one worker each): whenever a program writes a ring region (its
++    // non-binary region always, its binary region when send_binary), every earlier program that uses an overlapping
++    // region must be complete by then according to the stalls issued so far. A stall with sync_count c means the
++    // programs at positions < c are complete; stall_before_program happens after the program's non-binary writes.
++    static ::testing::AssertionResult stalls_cover_overwrites(
++        const std::vector<TraceNode>& trace_nodes, const std::vector<Placed>& placed) {
++        auto overlaps = [](uint32_t a, uint32_t sa, uint32_t b, uint32_t sb) {
++            return sa > 0 && sb > 0 && a < b + sb && b < a + sa;
++        };
++        int64_t complete_below = 0;  // programs at positions < complete_below are known complete
++        for (size_t i = 0; i < trace_nodes.size(); i++) {
++            const auto& md = trace_nodes[i].dispatch_metadata;
++            const int64_t before_nonbinary = md.stall_first ? std::max<int64_t>(complete_below, md.sync_count)
++                                                            : complete_below;
++            const int64_t before_binary =
++                (md.stall_first || md.stall_before_program) ? std::max<int64_t>(complete_below, md.sync_count)
++                                                            : complete_below;
++            const auto& p = placed[i];
++            for (size_t j = 0; j < i; j++) {
++                const auto& q = placed[j];
++                const bool nb_hit = overlaps(p.nonbinary_addr, p.nonbinary_size, q.nonbinary_addr, q.nonbinary_size) ||
++                                    overlaps(p.nonbinary_addr, p.nonbinary_size, q.binary_addr, q.binary_size);
++                const bool bin_hit = p.send_binary &&
++                                     (overlaps(p.binary_addr, p.binary_size, q.nonbinary_addr, q.nonbinary_size) ||
++                                      overlaps(p.binary_addr, p.binary_size, q.binary_addr, q.binary_size));
++                if ((nb_hit && static_cast<int64_t>(j) >= before_nonbinary) ||
++                    (bin_hit && static_cast<int64_t>(j) >= before_binary)) {
++                    return ::testing::AssertionFailure()
++                           << "program " << i << " overwrites a region of program " << j << " without a stall";
++                }
++            }
++            complete_below = before_binary;
++        }
++        return ::testing::AssertionSuccess();
++    }
+ };
+ // NOLINTEND(cppcoreguidelines-virtual-class-destructor)
+ 
+@@ -1058,4 +1139,313 @@ TEST_F(SimpleTraceAllocatorDeviceFixture, FirstProgramPreloadNotAnalysedForTwoSu
+     EXPECT_FALSE(allocator.first_program_preload().analysed);
+ }
+ 
++// --- TT_METAL_TRACE_RING_PLACEMENT ---
++
++TEST_F(SimpleTraceAllocatorFixture, CPU_ForcedAddressEvaluatedLikeAnyCandidate) {
++    // Region of program 0 at [0, 100), program 1 at [100, 200). Forcing program 2 onto [150, 250) overlaps program 1
++    // only: it is placed there and syncs on program 1, although the stock walk would pick the free space at the top.
++    extra_data_.resize(3);
++    auto alloc = make_allocator(1000);
++    add_memory_usage(alloc, 0, 0, ExtraData::kNonBinary, 100, 10);
++    add_memory_usage(alloc, 100, 1, ExtraData::kNonBinary, 100, 11);
++    auto [sync, addr] = alloc.allocate_region(100, 2, ExtraData::kNonBinary, 12, /*top_down=*/true, 150u);
++    ASSERT_TRUE(addr.has_value());
++    EXPECT_EQ(*addr, 150u);
++    EXPECT_EQ(sync, std::optional<uint32_t>(1));
++}
++
++TEST_F(SimpleTraceAllocatorFixture, CPU_ForcedAddressInvalidFallsBackToStock) {
++    // Forcing onto the program's own region (or out of range) is not a placement: the stock walk runs.
++    extra_data_.resize(2);
++    auto alloc = make_allocator(1000);
++    add_memory_usage(alloc, 0, 1, ExtraData::kNonBinary, 100, 10);
++    auto [sync, addr] = alloc.allocate_region(100, 1, ExtraData::kBinary, 10, /*top_down=*/true, 50u);
++    ASSERT_TRUE(addr.has_value());
++    EXPECT_EQ(*addr, 900u);
++    EXPECT_FALSE(sync.has_value());
++    auto [sync2, addr2] = alloc.allocate_region(100, 1, ExtraData::kBinary, 11, /*top_down=*/true, 950u);
++    ASSERT_TRUE(addr2.has_value());
++    EXPECT_EQ(*addr2, 800u);
++}
++
++TEST_F(SimpleTraceAllocatorFixture, CPU_ForcedAddressRespectsReservation) {
++    extra_data_.resize(2);
++    auto alloc = make_allocator(1000);
++    add_memory_usage(alloc, 900, 0, ExtraData::kNonBinary, 100, 10);
++    reserve_region(alloc, 900);
++    auto [sync, addr] = alloc.allocate_region(200, 1, ExtraData::kNonBinary, 11, /*top_down=*/true, 800u);
++    ASSERT_TRUE(addr.has_value());
++    EXPECT_EQ(*addr, 700u);  // stock walk: just below the reserved region
++    EXPECT_FALSE(sync.has_value());
++}
++
++TEST_F(SimpleTraceAllocatorFixture, CPU_CandidateAddresses) {
++    extra_data_.resize(2);
++    auto alloc = make_allocator(1000);
++    add_memory_usage(alloc, 300, 0, ExtraData::kNonBinary, 100, 10);
++    EXPECT_EQ(alloc.candidate_addresses(100), (std::vector<uint32_t>{0, 200, 400, 900}));
++    EXPECT_EQ(alloc.candidate_addresses(700), (std::vector<uint32_t>{0, 300}));
++    EXPECT_TRUE(alloc.candidate_addresses(1001).empty());
++}
++
++TEST_F(SimpleTraceAllocatorFixture, CPU_LargestAnchoredFreeRun) {
++    extra_data_.resize(4);
++    auto alloc = make_allocator(1000);
++    EXPECT_EQ(alloc.largest_anchored_free_run(0), 1000u);
++    // Program 2 uses [100, 200) and [600, 700); program 1's region does not block.
++    add_memory_usage(alloc, 100, 2, ExtraData::kNonBinary, 100, 10);
++    add_memory_usage(alloc, 600, 2, ExtraData::kBinary, 100, 10);
++    add_memory_usage(alloc, 300, 1, ExtraData::kBinary, 200, 11);
++    // Runs: [0, 100) at the ring start, [200, 600) not anchored, [700, 1000) at the ring end.
++    EXPECT_EQ(alloc.largest_anchored_free_run(2), 300u);
++    // A reserved region at [900, 1000) anchors the run [700, 900) and takes the ring end.
++    add_memory_usage(alloc, 900, 0, ExtraData::kNonBinary, 100, 12);
++    reserve_region(alloc, 900);
++    EXPECT_EQ(alloc.largest_anchored_free_run(2), 200u);
++    // A reserved region inside [200, 600) anchors its two sides.
++    add_memory_usage(alloc, 250, 0, ExtraData::kNonBinary, 10, 13);
++    reserve_region(alloc, 250);
++    EXPECT_EQ(alloc.largest_anchored_free_run(2), 340u);
++}
++
++namespace {
++// A decoder token step: four layers and a vocabulary program, binaries re-sent at every launch (two layer binaries
++// fit in the 70,704 B ring, three do not). Sizes from a Whisper decoder on Blackhole.
++struct StepProgram {
++    uint32_t nonbinary, binary;
++};
++constexpr std::array<StepProgram, 5> kTokenStep = {
++    {{928, 33472}, {912, 31216}, {912, 31216}, {832, 34896}, {160, 9968}}};
++constexpr uint32_t kTokenRing = 70704;
++}  // namespace
++
++TEST_F(SimpleTraceAllocatorDeviceFixture, RingPlacementTokenStepWaitFree) {
++    const uint32_t ti = tensix_index(hal_);
++    using Steering = SimpleTraceAllocator::FirstProgramSteering;
++    using Policy = SimpleTraceAllocator::PlacementPolicy;
++    std::vector<std::shared_ptr<detail::ProgramImpl>> programs;
++    for (const auto& p : kTokenStep) {
++        programs.push_back(make_program(make_program_specs_for_index(ti, p.nonbinary, p.binary)));
++    }
++    for (auto steering : {Steering::None, Steering::Reserve}) {
++        for (uint32_t k = 1; k <= 8; k++) {
++            std::array<uint32_t, 2> waits{};
++            for (auto policy : {Policy::Stock, Policy::AvoidPreviousWait}) {
++                std::vector<TraceNode> trace_nodes;
++                std::vector<std::pair<uint32_t, uint32_t>> sizes;
++                for (uint32_t step = 0; step < k; step++) {
++                    for (size_t p = 0; p < kTokenStep.size(); p++) {
++                        trace_nodes.push_back(make_trace_node({}, SubDeviceId{0}, 1, programs[p]));
++                        sizes.emplace_back(kTokenStep[p].nonbinary, kTokenStep[p].binary);
++                    }
++                }
++                auto ptrs = make_trace_node_ptrs(trace_nodes);
++                auto allocator = make_allocator(kTokenRing);
++                allocator.allocate_trace_programs(hal_, ptrs, /*analyse_first_program=*/true, steering, policy);
++                EXPECT_TRUE(stalls_cover_overwrites(trace_nodes, placed_tensix(trace_nodes, sizes, ti, 0)))
++                    << "k " << k;
++                waits[policy == Policy::Stock ? 0 : 1] = waits_on_previous(trace_nodes);
++                // One line per trace, for comparison with a host-side model of the allocator.
++                std::cout << "RINGPLACE k=" << k << " steer=" << static_cast<int>(steering)
++                          << " policy=" << static_cast<int>(policy) << ":";
++                for (const auto& node : trace_nodes) {
++                    const auto& md = node.dispatch_metadata;
++                    std::cout << " " << md.nonbinary_kernel_config_addrs[ti].addr << ","
++                              << md.binary_kernel_config_addrs[ti].addr << "," << md.send_binary << ","
++                              << md.stall_first << md.stall_before_program << "," << md.sync_count;
++                }
++                std::cout << std::endl;
++                if (policy == Policy::AvoidPreviousWait && steering == Steering::Reserve) {
++                    // The first-program preload stays possible; for an even number of steps the trace's last
++                    // program also keeps off the first program's binary, so the binary can be written early too.
++                    EXPECT_TRUE(allocator.first_program_preload().nonbinary_wait_pos.has_value()) << "k " << k;
++                    if (k % 2 == 0) {
++                        EXPECT_TRUE(allocator.first_program_preload().full_wait_pos.has_value()) << "k " << k;
++                    }
++                }
++            }
++            EXPECT_EQ(waits[1], 0u) << "k " << k << " steering " << static_cast<int>(steering);
++            if (k == 3) {
++                EXPECT_GT(waits[0], 0u) << "stock placement of this trace has waits at k = 3";
++            }
++        }
++    }
++}
++
++TEST_F(SimpleTraceAllocatorDeviceFixture, RingPlacementRobustToSizeChanges) {
++    // Every size of the token step moved by up to +-1024 B: no wait on the previous program whenever every two
++    // consecutive programs fit in the ring (outside the reserved region, with steering).
++    const uint32_t ti = tensix_index(hal_);
++    std::mt19937 rng(12345);
++    std::uniform_int_distribution<int> delta(-64, 64);
++    uint32_t checked = 0;
++    for (int trial = 0; trial < 200; trial++) {
++        std::array<StepProgram, 5> step{};
++        for (size_t p = 0; p < step.size(); p++) {
++            // Signed arithmetic: the vocabulary program's 160 B non-binary config cannot shrink by 1 KB.
++            step[p].nonbinary = static_cast<uint32_t>(
++                std::max<int64_t>(16, static_cast<int64_t>(kTokenStep[p].nonbinary) + (16 * delta(rng))));
++            step[p].binary = static_cast<uint32_t>(static_cast<int64_t>(kTokenStep[p].binary) + (16 * delta(rng)));
++        }
++        std::vector<std::shared_ptr<detail::ProgramImpl>> programs;
++        for (const auto& p : step) {
++            programs.push_back(make_program(make_program_specs_for_index(ti, p.nonbinary, p.binary)));
++        }
++        for (auto steering :
++             {SimpleTraceAllocator::FirstProgramSteering::None, SimpleTraceAllocator::FirstProgramSteering::Reserve}) {
++            uint32_t usable = kTokenRing;
++            if (steering == SimpleTraceAllocator::FirstProgramSteering::Reserve) {
++                usable -= step[0].nonbinary;
++            }
++            bool pairs_fit = true;
++            for (size_t p = 0; p < step.size(); p++) {
++                const auto& a = step[p];
++                const auto& b = step[(p + 1) % step.size()];
++                pairs_fit = pairs_fit && a.nonbinary + a.binary + b.nonbinary + b.binary <= usable;
++            }
++            for (uint32_t k = 1; k <= 4; k++) {
++                std::vector<TraceNode> trace_nodes;
++                std::vector<std::pair<uint32_t, uint32_t>> sizes;
++                for (uint32_t s = 0; s < k; s++) {
++                    for (size_t p = 0; p < step.size(); p++) {
++                        trace_nodes.push_back(make_trace_node({}, SubDeviceId{0}, 1, programs[p]));
++                        sizes.emplace_back(step[p].nonbinary, step[p].binary);
++                    }
++                }
++                auto ptrs = make_trace_node_ptrs(trace_nodes);
++                auto allocator = make_allocator(kTokenRing);
++                allocator.allocate_trace_programs(
++                    hal_,
++                    ptrs,
++                    /*analyse_first_program=*/true,
++                    steering,
++                    SimpleTraceAllocator::PlacementPolicy::AvoidPreviousWait);
++                EXPECT_TRUE(stalls_cover_overwrites(trace_nodes, placed_tensix(trace_nodes, sizes, ti, 0)));
++                if (pairs_fit) {
++                    EXPECT_EQ(waits_on_previous(trace_nodes), 0u) << "trial " << trial << " k " << k;
++                    checked++;
++                }
++            }
++        }
++    }
++    EXPECT_GT(checked, 400u);
++}
++
++TEST_F(SimpleTraceAllocatorDeviceFixture, RingPlacementStallsCoverRandomTraces) {
++    // Random traces (programs reused at random, sizes from tiny to almost the whole ring): with either policy every
++    // overwrite of a region still in use by an earlier program is covered by an issued stall.
++    const uint32_t ti = tensix_index(hal_);
++    std::mt19937 rng(777);
++    constexpr uint32_t ring = 4096;
++    for (int trial = 0; trial < 300; trial++) {
++        const uint32_t num_programs = 1 + (rng() % 8);
++        const uint32_t length = 1 + (rng() % 40);
++        std::vector<std::shared_ptr<detail::ProgramImpl>> programs;
++        std::vector<std::pair<uint32_t, uint32_t>> program_sizes;
++        for (uint32_t p = 0; p < num_programs; p++) {
++            const uint32_t nonbinary = 16 * (rng() % 40);
++            const uint32_t binary = 16 * (1 + (rng() % 120));
++            programs.push_back(make_program(make_program_specs_for_index(ti, nonbinary, binary)));
++            program_sizes.emplace_back(nonbinary, binary);
++        }
++        std::vector<uint32_t> sequence;
++        for (uint32_t i = 0; i < length; i++) {
++            sequence.push_back((trial % 2 == 0) ? (rng() % num_programs) : (i % num_programs));
++        }
++        for (auto policy :
++             {SimpleTraceAllocator::PlacementPolicy::Stock, SimpleTraceAllocator::PlacementPolicy::AvoidPreviousWait}) {
++            for (auto steering :
++                 {SimpleTraceAllocator::FirstProgramSteering::None,
++                  SimpleTraceAllocator::FirstProgramSteering::Reserve}) {
++                std::vector<TraceNode> trace_nodes;
++                std::vector<std::pair<uint32_t, uint32_t>> sizes;
++                for (uint32_t p : sequence) {
++                    trace_nodes.push_back(make_trace_node({}, SubDeviceId{0}, 1, programs[p]));
++                    sizes.push_back(program_sizes[p]);
++                }
++                auto ptrs = make_trace_node_ptrs(trace_nodes);
++                auto allocator = make_allocator(ring);
++                allocator.allocate_trace_programs(hal_, ptrs, /*analyse_first_program=*/true, steering, policy);
++                EXPECT_TRUE(stalls_cover_overwrites(trace_nodes, placed_tensix(trace_nodes, sizes, ti, 0)))
++                    << "trial " << trial;
++            }
++        }
++    }
++}
++
++TEST_F(SimpleTraceAllocatorDeviceFixture, RingPlacementKeepsStockWhenNothingWaits) {
++    // As LargeTraceSequence: three small programs that all stay cached. The stock placement never waits and always
++    // leaves room for the next program, so the policy places everything exactly as the stock rule.
++    const uint32_t ti = tensix_index(hal_);
++    auto specs = make_program_specs_for_index(ti, 24, 16);
++    std::array<std::shared_ptr<detail::ProgramImpl>, 3> programs = {
++        make_program(specs), make_program(specs), make_program(specs)};
++    std::array<std::vector<TraceNode>, 2> runs;
++    for (int r = 0; r < 2; r++) {
++        for (uint32_t index = 0; index < 20; ++index) {
++            runs[r].push_back(make_trace_node(specs, SubDeviceId{0}, (index % 4) + 1, programs[index % 3]));
++        }
++        auto ptrs = make_trace_node_ptrs(runs[r]);
++        auto allocator = make_allocator(128);
++        allocator.allocate_trace_programs(
++            hal_,
++            ptrs,
++            false,
++            SimpleTraceAllocator::FirstProgramSteering::None,
++            r == 0 ? SimpleTraceAllocator::PlacementPolicy::Stock
++                   : SimpleTraceAllocator::PlacementPolicy::AvoidPreviousWait);
++        if (r == 1) {
++            EXPECT_EQ(allocator.num_replaced_programs(), 0u);
++        }
++    }
++    for (size_t i = 0; i < runs[0].size(); i++) {
++        const auto& a = runs[0][i].dispatch_metadata;
++        const auto& b = runs[1][i].dispatch_metadata;
++        EXPECT_EQ(a.nonbinary_kernel_config_addrs[ti].addr, b.nonbinary_kernel_config_addrs[ti].addr);
++        EXPECT_EQ(a.binary_kernel_config_addrs[ti].addr, b.binary_kernel_config_addrs[ti].addr);
++        EXPECT_EQ(a.send_binary, b.send_binary);
++        EXPECT_EQ(a.sync_count, b.sync_count);
++        EXPECT_EQ(a.stall_first, b.stall_first);
++        EXPECT_EQ(a.stall_before_program, b.stall_before_program);
++    }
++}
++
++TEST_F(SimpleTraceAllocatorDeviceFixture, RingPlacementCaptureCost) {
++    // Host time of the allocation of a long trace (2,000 programs of 50 distinct ones, 1-24 KB each, 70,704 B ring)
++    // with each policy; printed, not asserted beyond a loose bound. Also: the policy never adds waits here.
++    const uint32_t ti = tensix_index(hal_);
++    std::mt19937 rng(4242);
++    std::vector<std::shared_ptr<detail::ProgramImpl>> programs;
++    for (int p = 0; p < 50; p++) {
++        programs.push_back(
++            make_program(make_program_specs_for_index(ti, 16 * (1 + (rng() % 64)), 16 * (64 + (rng() % 1472)))));
++    }
++    std::vector<uint32_t> sequence;
++    for (int i = 0; i < 2000; i++) {
++        sequence.push_back(rng() % programs.size());
++    }
++    std::array<uint32_t, 2> waits{};
++    for (auto policy :
++         {SimpleTraceAllocator::PlacementPolicy::Stock, SimpleTraceAllocator::PlacementPolicy::AvoidPreviousWait}) {
++        std::vector<TraceNode> trace_nodes;
++        for (uint32_t p : sequence) {
++            trace_nodes.push_back(make_trace_node({}, SubDeviceId{0}, 1, programs[p]));
++        }
++        auto ptrs = make_trace_node_ptrs(trace_nodes);
++        auto allocator = make_allocator(kTokenRing);
++        const auto start = std::chrono::steady_clock::now();
++        allocator.allocate_trace_programs(
++            hal_, ptrs, false, SimpleTraceAllocator::FirstProgramSteering::None, policy);
++        const auto us =
++            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
++        const int which = policy == SimpleTraceAllocator::PlacementPolicy::Stock ? 0 : 1;
++        waits[which] = waits_on_previous(trace_nodes);
++        std::cout << "RINGPLACE_COST policy=" << which << " programs=" << trace_nodes.size() << " us=" << us
++                  << " waits_on_previous=" << waits[which] << " replaced=" << allocator.num_replaced_programs()
++                  << std::endl;
++        EXPECT_LT(us, 5000000);
++    }
++    EXPECT_LE(waits[1], waits[0]);
++}
++
+ }  // namespace tt::tt_metal
+diff --git a/tt_metal/distributed/fd_mesh_command_queue.cpp b/tt_metal/distributed/fd_mesh_command_queue.cpp
+index 891bcca..df7463f 100644
+--- a/tt_metal/distributed/fd_mesh_command_queue.cpp
++++ b/tt_metal/distributed/fd_mesh_command_queue.cpp
+@@ -2040,6 +2040,10 @@ void FDMeshCommandQueue::record_end() {
+         const bool preload_candidate = preload_option != 0 && preload_reason.empty();
+ 
+         SimpleTraceAllocator allocator{ringbuffer_configs};
++        // TT_METAL_TRACE_RING_PLACEMENT: placement policy in the kernel-config ring (0: stock).
++        const auto placement = mesh_device_->impl().metal_env().get_rtoptions().get_trace_ring_placement() != 0
++                                   ? SimpleTraceAllocator::PlacementPolicy::AvoidPreviousWait
++                                   : SimpleTraceAllocator::PlacementPolicy::Stock;
+         allocator.allocate_trace_programs(
+             hal,
+             trace_nodes,
+@@ -2047,7 +2051,17 @@ void FDMeshCommandQueue::record_end() {
+             /*steering=*/!preload_candidate                ? SimpleTraceAllocator::FirstProgramSteering::None
+             : (preload_option & 8) != 0 ? SimpleTraceAllocator::FirstProgramSteering::Reserve
+             : (preload_option & 2) != 0 ? SimpleTraceAllocator::FirstProgramSteering::Soft
+-                                        : SimpleTraceAllocator::FirstProgramSteering::None);
++                                        : SimpleTraceAllocator::FirstProgramSteering::None,
++            placement);
++        if (placement != SimpleTraceAllocator::PlacementPolicy::Stock) {
++            log_info(
++                tt::LogMetal,
++                "TT_METAL_TRACE_RING_PLACEMENT: trace of {} programs: {} placed away from the stock choice, {} wait "
++                "for the program just before",
++                trace_nodes.size(),
++                allocator.num_replaced_programs(),
++                allocator.num_waits_on_previous());
++        }
+ 
+         // Choose how the first program's config is split off (see SimpleTraceAllocator::FirstProgramPreload):
+         //   resident: its binary is still in the ring after a replay; early = non-binary config (+ the prefetcher
+diff --git a/tt_metal/impl/dispatch/simple_trace_allocator.cpp b/tt_metal/impl/dispatch/simple_trace_allocator.cpp
+index d2aa0c7..9b3d01d 100644
+--- a/tt_metal/impl/dispatch/simple_trace_allocator.cpp
++++ b/tt_metal/impl/dispatch/simple_trace_allocator.cpp
+@@ -15,7 +15,12 @@
+ namespace tt::tt_metal {
+ 
+ std::pair<std::optional<uint32_t>, std::optional<uint32_t>> SimpleTraceAllocator::RegionAllocator::allocate_region(
+-    uint32_t size, uint32_t trace_idx, uint32_t data_type, uint64_t program_id, bool top_down) {
++    uint32_t size,
++    uint32_t trace_idx,
++    uint32_t data_type,
++    uint64_t program_id,
++    bool top_down,
++    std::optional<uint32_t> forced_addr) {
+     std::optional<uint32_t> best_addr;
+     float best_cost = std::numeric_limits<float>::infinity();
+     std::optional<uint32_t> best_region_sync_idx;
+@@ -114,7 +119,17 @@ std::pair<std::optional<uint32_t>, std::optional<uint32_t>> SimpleTraceAllocator
+     // placement would overlap the same or a larger number of allocations by moving it to one of
+     // these slots. TODO: sweepline algorithm, so the best position can be calculated in linear
+     // time relative to the number of regions.
+-    if (top_down) {
++    if (forced_addr.has_value()) {
++        // TT_METAL_TRACE_RING_PLACEMENT: a placement chosen by plan_tensix_placement. Evaluated like any candidate,
++        // so the sync index is derived from the regions it overlaps exactly as in the walks below.
++        if (*forced_addr <= ringbuffer_size_ && size <= ringbuffer_size_ - *forced_addr) {
++            evaluate(*forced_addr, regions_.cbegin());
++        }
++        if (!best_addr.has_value()) {
++            // Not a valid placement (overlaps this program's own data or a reservation): search as without it.
++            return allocate_region(size, trace_idx, data_type, program_id, top_down);
++        }
++    } else if (top_down) {
+         auto first_top_down_scan_begin = [&](const std::map<uint32_t, MemoryUsage>::const_reverse_iterator& reverse_begin,
+                                              std::map<uint32_t, MemoryUsage>::const_iterator default_begin,
+                                              uint32_t addr) {
+@@ -204,9 +219,250 @@ std::pair<std::optional<uint32_t>, std::optional<uint32_t>> SimpleTraceAllocator
+     return {best_region_sync_idx, best_addr};
+ }
+ 
++std::vector<uint32_t> SimpleTraceAllocator::RegionAllocator::candidate_addresses(uint32_t size) const {
++    std::set<uint32_t> candidates;
++    if (size == 0 || size > ringbuffer_size_) {
++        return {};
++    }
++    candidates.insert(0);
++    candidates.insert(ringbuffer_size_ - size);
++    for (const auto& [addr, usage] : regions_) {
++        if (addr >= size) {
++            candidates.insert(addr - size);
++        }
++        const uint32_t end = addr + usage.size;
++        if (end <= ringbuffer_size_ - size) {
++            candidates.insert(end);
++        }
++    }
++    return {candidates.begin(), candidates.end()};
++}
++
++uint32_t SimpleTraceAllocator::RegionAllocator::largest_anchored_free_run(uint32_t trace_idx) const {
++    // regions_ is ordered by address and its regions never overlap.
++    uint32_t best = 0;
++    uint32_t pos = 0;
++    bool left_anchored = true;  // the run starting at `pos` touches the ring start or a reserved region
++    for (const auto& [addr, usage] : regions_) {
++        if (usage.trace_idx != trace_idx && !usage.reserved) {
++            continue;
++        }
++        if (addr > pos && (left_anchored || usage.reserved)) {
++            best = std::max(best, addr - pos);
++        }
++        pos = std::max(pos, addr + usage.size);
++        left_anchored = usage.reserved;
++    }
++    if (ringbuffer_size_ > pos) {
++        best = std::max(best, ringbuffer_size_ - pos);
++    }
++    return best;
++}
++
++uint32_t SimpleTraceAllocator::RegionAllocator::largest_free_run(uint32_t trace_idx) const {
++    uint32_t best = 0;
++    uint32_t pos = 0;
++    for (const auto& [addr, usage] : regions_) {
++        if (usage.trace_idx != trace_idx && !usage.reserved) {
++            continue;
++        }
++        if (addr > pos) {
++            best = std::max(best, addr - pos);
++        }
++        pos = std::max(pos, addr + usage.size);
++    }
++    if (ringbuffer_size_ > pos) {
++        best = std::max(best, ringbuffer_size_ - pos);
++    }
++    return best;
++}
++
++// TT_METAL_TRACE_RING_PLACEMENT (PlacementPolicy::AvoidPreviousWait).
++// Places one program's Tensix regions on `state` exactly as allocate_trace_programs_on_subdevice does (the same
++// allocate_region() calls, forced or not) and scores the result. nullopt: the binary did not fit, i.e. the caller would
++// reset the ring and wait for the previous program.
++std::optional<SimpleTraceAllocator::PlacementScore> SimpleTraceAllocator::simulate_tensix_placement(
++    RegionAllocator& state,
++    const TensixRequest& request,
++    std::optional<uint32_t> nonbinary_addr,
++    std::optional<uint32_t> binary_addr) {
++    constexpr uint32_t desired_write_ahead = std::min(dev_msgs::launch_msg_buffer_num_entries, 7u);
++    const uint32_t i = request.trace_idx;
++    auto [nonbinary_sync, rta_addr] = state.allocate_region(
++        request.nonbinary_size, i, ExtraData::kNonBinary, request.program_id, /*top_down=*/true, nonbinary_addr);
++    if (!rta_addr.has_value()) {
++        return std::nullopt;
++    }
++    std::optional<uint32_t> binary_sync;
++    uint32_t binary_sent = 0;
++    std::optional<uint32_t> binary_addr_used;
++    if (request.binary_size > 0) {
++        if (auto cached = state.get_region(ExtraData::kBinary, request.program_id)) {
++            state.update_region_trace_idx(*cached, i);
++            binary_addr_used = cached;
++        } else {
++            auto res = state.allocate_region(
++                request.binary_size, i, ExtraData::kBinary, request.program_id, request.binary_top_down, binary_addr);
++            if (!res.second.has_value()) {
++                return std::nullopt;
++            }
++            binary_sync = res.first;
++            state.add_region(ExtraData::kBinary, request.program_id, *res.second);
++            binary_sent = request.binary_size;
++            binary_addr_used = res.second;
++        }
++    }
++    if (request.pin) {
++        state.pin_region(*rta_addr, request.reserve);
++    }
++    binary_sync = merge_syncs(binary_sync, request.window_sync_idx);
++    const auto sync = merge_syncs(nonbinary_sync, binary_sync);
++    PlacementScore score;
++    score.binary_bytes = binary_sent;
++    if (request.avoid_region.has_value()) {
++        const auto [avoid_addr, avoid_size] = *request.avoid_region;
++        const bool hit_nonbinary = request.nonbinary_size > 0 && avoid_size > 0 &&
++                                   intersects(*rta_addr, request.nonbinary_size, avoid_addr, avoid_size);
++        const bool hit_binary = binary_addr_used.has_value() && avoid_size > 0 &&
++                                intersects(*binary_addr_used, request.binary_size, avoid_addr, avoid_size);
++        score.overlaps_avoid = (hit_nonbinary || hit_binary) ? 1 : 0;
++    }
++    score.last_stall_idx = request.last_stall_idx;
++    if (sync.has_value() && (!request.last_stall_idx.has_value() || *sync > *request.last_stall_idx)) {
++        score.last_stall_idx = sync;
++        score.waits_previous = (request.previous_idx.has_value() && *sync == *request.previous_idx) ? 1 : 0;
++        if (i - *sync < desired_write_ahead) {
++            score.badness = 1u << (desired_write_ahead - (i - *sync));
++        }
++    }
++    uint32_t next_need = 0;
++    if (request.next_program_id.has_value()) {
++        next_need = request.next_nonbinary_size;
++        if (request.next_binary_size > 0 &&
++            !state.get_region(ExtraData::kBinary, *request.next_program_id).has_value()) {
++            next_need += request.next_binary_size;
++        }
++    }
++    score.boxed_in = state.largest_anchored_free_run(i) < next_need ? 1 : 0;
++    return score;
++}
++
++// The placements tried for one program: every touching candidate of the non-binary region (in ascending order),
++// each combined with every touching candidate of the binary region on the state after it (nullopt: none to place).
++std::vector<SimpleTraceAllocator::TensixPlacement> SimpleTraceAllocator::candidate_tensix_placements(
++    const RegionAllocator& allocator, const TensixRequest& request) {
++    std::vector<std::optional<uint32_t>> nonbinary_choices;
++    if (request.nonbinary_size > 0) {
++        for (uint32_t addr : allocator.candidate_addresses(request.nonbinary_size)) {
++            nonbinary_choices.emplace_back(addr);
++        }
++    }
++    if (nonbinary_choices.empty()) {
++        nonbinary_choices.emplace_back(std::nullopt);
++    }
++    const bool binary_cached = allocator.get_region(ExtraData::kBinary, request.program_id).has_value();
++    std::vector<TensixPlacement> out;
++    for (const auto& nonbinary_addr : nonbinary_choices) {
++        if (request.binary_size > 0 && !binary_cached) {
++            RegionAllocator state = allocator;
++            state.allocate_region(
++                request.nonbinary_size,
++                request.trace_idx,
++                ExtraData::kNonBinary,
++                request.program_id,
++                /*top_down=*/true,
++                nonbinary_addr);
++            for (uint32_t addr : state.candidate_addresses(request.binary_size)) {
++                out.push_back({nonbinary_addr, addr});
++            }
++        } else {
++            out.push_back({nonbinary_addr, std::nullopt});
++        }
++    }
++    return out;
++}
++
++// Choose where one program's Tensix non-binary and binary regions go. A placement is scored, lexicographically, by
++//   1. does it make this program wait for the program launched just before it (the dispatcher then cannot write
++//      this program's config while that program runs: the launch is not hidden)?
++//   2. does it leave no anchored free run (see largest_anchored_free_run) large enough for the next program's
++//      non-binary data plus its binary (unless that binary is still cached)?
++//   3. does it overlap the request's avoid_region (TT_METAL_TRACE_PRELOAD_FIRST steering: the trace's last program
++//      and the first program's binary)?
++//   4. the stock badness of the stall it issues (2^(7 - distance) for a stall on a program less than 7 back),
++//   5. the binary bytes it sends (0 when the binary stays cached).
++// The stock choice is kept when it passes 1 and 3 and either passes 2 or still lets the next program be placed so
++// that it passes 1 and 2 (`next` describes the next program; its stall state follows from this program's placement).
++// Otherwise every candidate placement is scored and the best one is taken (ties: the stock choice, then candidates in
++// ascending address order); candidates whose binary does not fit are skipped. A stock choice whose binary does not
++// fit (the caller would then reset the ring and wait for the previous program) is replaced by any candidate that fits.
++// Invariant: if program i's placement passes 2, program i+1 can be placed as one block at the anchored end of that
++// run (non-binary region at the anchor, binary next to it; both are candidates), which passes 1, and which passes 2
++// too when the two programs' configs fit together between two anchors (ring ends / reserved regions). Keeping a stock
++// choice also keeps such a placement available for the next program. So when every two consecutive programs fit and
++// no binary is reused from the cache, no program waits for the one just before it.
++// Only placement is chosen here: the stall of the chosen placement is computed by the caller as for any other.
++// Cost per program: one simulated placement when the stock choice passes 1 and 2; up to C^2 more for the check of the
++// next program or for the search, C = 2 * (number of live regions) + 2, each O(number of live regions).
++SimpleTraceAllocator::TensixPlacement SimpleTraceAllocator::plan_tensix_placement(
++    const RegionAllocator& allocator, const TensixRequest& request, const TensixRequest* next) {
++    TensixPlacement best;
++    PlacementScore best_score{
++        .waits_previous = 1,
++        .boxed_in = 1,
++        .overlaps_avoid = 1,
++        .badness = std::numeric_limits<uint32_t>::max(),
++        .binary_bytes = std::numeric_limits<uint32_t>::max()};
++    {
++        RegionAllocator state = allocator;
++        auto stock = simulate_tensix_placement(state, request, std::nullopt, std::nullopt);
++        if (stock.has_value() && stock->waits_previous == 0 && stock->overlaps_avoid == 0) {
++            if (stock->boxed_in == 0) {
++                return best;
++            }
++            if (next != nullptr) {
++                TensixRequest next_request = *next;
++                next_request.last_stall_idx = stock->last_stall_idx;
++                for (const auto& placement : candidate_tensix_placements(state, next_request)) {
++                    RegionAllocator next_state = state;
++                    auto score = simulate_tensix_placement(
++                        next_state, next_request, placement.nonbinary_addr, placement.binary_addr);
++                    if (score.has_value() && score->waits_previous == 0 && score->boxed_in == 0) {
++                        return best;
++                    }
++                }
++                // The stock placement of the next program is not among the candidates above; try it too.
++                RegionAllocator next_state = state;
++                auto score = simulate_tensix_placement(next_state, next_request, std::nullopt, std::nullopt);
++                if (score.has_value() && score->waits_previous == 0 && score->boxed_in == 0) {
++                    return best;
++                }
++            }
++        }
++        if (stock.has_value()) {
++            best_score = *stock;
++        }
++    }
++    for (const auto& placement : candidate_tensix_placements(allocator, request)) {
++        RegionAllocator state = allocator;
++        auto score = simulate_tensix_placement(state, request, placement.nonbinary_addr, placement.binary_addr);
++        if (score.has_value() && score->key() < best_score.key()) {
++            best_score = *score;
++            best = placement;
++        }
++    }
++    return best;
++}
++
+ void SimpleTraceAllocator::allocate_trace_programs(
+-    const Hal& hal, std::vector<TraceNode*>& trace_nodes, bool analyse_first_program, FirstProgramSteering steering) {
++    const Hal& hal,
++    std::vector<TraceNode*>& trace_nodes,
++    bool analyse_first_program,
++    FirstProgramSteering steering,
++    PlacementPolicy placement) {
+     first_program_preload_ = FirstProgramPreload{};
++    num_replaced_programs_ = 0;
++    num_waits_on_previous_ = 0;
+     std::map<uint64_t, uint32_t> program_ids_use_map;
+     extra_data_.resize(trace_nodes.size());
+ 
+@@ -232,7 +488,8 @@ void SimpleTraceAllocator::allocate_trace_programs(
+             trace_nodes,
+             sub_device_id,
+             analyse_first_program && single_sub_device,
+-            single_sub_device ? steering : FirstProgramSteering::None);
++            single_sub_device ? steering : FirstProgramSteering::None,
++            placement);
+     }
+ }
+ 
+@@ -241,7 +498,8 @@ void SimpleTraceAllocator::allocate_trace_programs_on_subdevice(
+     std::vector<TraceNode*>& trace_nodes,
+     SubDeviceId sub_device_id,
+     bool analyse_first_program,
+-    FirstProgramSteering steering) {
++    FirstProgramSteering steering,
++    PlacementPolicy placement) {
+     uint32_t expected_workers_completed = 0;
+     uint32_t programmable_core_count = hal.get_programmable_core_type_count();
+     // For core types where the binary goes to a fixed L1 address (not stored in the config buffer),
+@@ -261,6 +519,55 @@ void SimpleTraceAllocator::allocate_trace_programs_on_subdevice(
+         program_regions.resize(trace_nodes.size());
+     }
+ 
++    // TT_METAL_TRACE_RING_PLACEMENT: Tensix ring sizes of a program ({non-binary, separately allocated binary})
++    // and, per node, the next node on this sub-device.
++    const bool plan_tensix = placement != PlacementPolicy::Stock;
++    const uint32_t tensix_index = hal.get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
++    const bool tensix_binary_in_config =
++        plan_tensix && hal.get_core_kernel_stored_in_config_buffer(HalProgrammableCoreType::TENSIX);
++    auto tensix_sizes = [&](const TraceNode& n) -> std::pair<uint32_t, uint32_t> {
++        const ProgramConfig& config = n.program->get_program_config(tensix_index);
++        if (tensix_binary_in_config) {
++            return {config.kernel_text_offset, config.kernel_text_size};
++        }
++        return {n.program->get_program_config_sizes()[tensix_index], 0};
++    };
++    // Subtract 1 because we don't want to overwrite watcher data for the last program to complete executing.
++    constexpr uint32_t max_queued_programs = dev_msgs::launch_msg_buffer_num_entries - 1;
++    std::vector<std::optional<size_t>> next_on_subdevice;
++    std::optional<std::pair<uint32_t, uint32_t>> first_tensix_binary;  // {offset, size} of the first program's binary
++    // The static part of a program's request (sizes, binary direction, next program); the stall state is filled in by
++    // the caller.
++    auto make_tensix_request = [&](size_t j) {
++        const TraceNode& n = *trace_nodes[j];
++        auto [nonbinary, binary] = tensix_sizes(n);
++        TensixRequest r{
++            .trace_idx = static_cast<uint32_t>(j),
++            .program_id = n.program->get_id(),
++            .nonbinary_size = nonbinary,
++            .binary_size = binary,
++            .binary_top_down = !extra_data_[j].next_use_idx[ExtraData::kBinary].has_value(),
++        };
++        if (next_on_subdevice[j].has_value()) {
++            const TraceNode& next_node = *trace_nodes[*next_on_subdevice[j]];
++            auto [next_nonbinary, next_binary] = tensix_sizes(next_node);
++            r.next_program_id = next_node.program->get_id();
++            r.next_nonbinary_size = next_nonbinary;
++            r.next_binary_size = next_binary;
++        }
++        return r;
++    };
++    if (plan_tensix) {
++        next_on_subdevice.resize(trace_nodes.size());
++        std::optional<size_t> next;
++        for (size_t i = trace_nodes.size(); i-- > 0;) {
++            if (trace_nodes[i]->sub_device_id == sub_device_id) {
++                next_on_subdevice[i] = next;
++                next = i;
++            }
++        }
++    }
++
+     for (size_t i = 0; i < trace_nodes.size(); i++) {
+         auto& node = *trace_nodes[i];
+         if (node.sub_device_id != sub_device_id) {
+@@ -307,16 +614,59 @@ void SimpleTraceAllocator::allocate_trace_programs_on_subdevice(
+             auto& allocator = region_allocators_[index];
+ 
+             uint64_t pid = node.program->get_id();
++            const bool binary_separate = has_separate_binary_offset && binary_in_config && binary_size > 0;
++            // If this binary won't be used again later in the trace, treat it as short-lived and pack it top-down.
++            // Otherwise allocate bottom-up so it can remain cached for future invocations of the same program.
++            const bool binary_top_down = !extra_data_[i].next_use_idx[ExtraData::kBinary].has_value();
++
++            // TT_METAL_TRACE_RING_PLACEMENT: where this program's Tensix regions go (nullopt: the stock choice).
++            TensixPlacement planned;
++            if (plan_tensix && core_type == HalProgrammableCoreType::TENSIX) {
++                TensixRequest request = make_tensix_request(i);
++                request.pin =
++                    steering != FirstProgramSteering::None && !first_program_dispatched && non_binary_size > 0;
++                request.reserve = steering == FirstProgramSteering::Reserve;
++                request.last_stall_idx = last_stall_idx;
++                if (!subdevice_launch_window.empty()) {
++                    request.previous_idx = static_cast<uint32_t>(subdevice_launch_window.back());
++                }
++                if (subdevice_launch_window.size() >= max_queued_programs) {
++                    request.window_sync_idx = static_cast<uint32_t>(subdevice_launch_window.front());
++                }
++                std::optional<TensixRequest> next_request;
++                if (next_on_subdevice[i].has_value()) {
++                    // The launch window as the next program will see it.
++                    std::deque<size_t> window = subdevice_launch_window;
++                    window.push_back(i);
++                    if (window.size() > max_queued_programs) {
++                        window.pop_front();
++                    }
++                    next_request = make_tensix_request(*next_on_subdevice[i]);
++                    next_request->previous_idx = static_cast<uint32_t>(i);
++                    if (window.size() >= max_queued_programs) {
++                        next_request->window_sync_idx = static_cast<uint32_t>(window.front());
++                    }
++                }
++                if (steering != FirstProgramSteering::None && first_program_dispatched &&
++                    !next_on_subdevice[i].has_value() && first_tensix_binary.has_value()) {
++                    request.avoid_region = first_tensix_binary;
++                }
++                planned = plan_tensix_placement(allocator, request, next_request ? &*next_request : nullptr);
++                if (planned.nonbinary_addr.has_value() || planned.binary_addr.has_value()) {
++                    num_replaced_programs_++;
++                }
++            }
++
+             // Non-binary entries are never reused, so place them top-down to leave the bottom of
+             // the ringbuffer free for cached binaries.
+-            auto [rta_sync_idx, rta_addr] =
+-                allocator.allocate_region(non_binary_size, i, ExtraData::kNonBinary, pid, /*top_down=*/true);
++            auto [rta_sync_idx, rta_addr] = allocator.allocate_region(
++                non_binary_size, i, ExtraData::kNonBinary, pid, /*top_down=*/true, planned.nonbinary_addr);
+ 
+             nonbinary_sync_idx = merge_syncs(nonbinary_sync_idx, rta_sync_idx);
+ 
+             uint32_t binary_addr = 0;
+ 
+-            if (has_separate_binary_offset && binary_in_config && binary_size > 0) {
++            if (binary_separate) {
+                 // Binary is stored in the config buffer and the dispatcher has a dedicated write
+                 // offset for this core type; allocate separately so it can be cached across
+                 // invocations of the same program.
+@@ -325,11 +675,8 @@ void SimpleTraceAllocator::allocate_trace_programs_on_subdevice(
+                     allocator.update_region_trace_idx(*mem_addr, i);
+                 } else {
+                     all_binaries_cached = false;
+-                    // If this binary won't be used again later in the trace, treat it as
+-                    // short-lived and pack it top-down. Otherwise allocate bottom-up so it can
+-                    // remain cached for future invocations of the same program.
+-                    bool binary_top_down = !extra_data_[i].next_use_idx[ExtraData::kBinary].has_value();
+-                    auto res = allocator.allocate_region(binary_size, i, ExtraData::kBinary, pid, binary_top_down);
++                    auto res = allocator.allocate_region(
++                        binary_size, i, ExtraData::kBinary, pid, binary_top_down, planned.binary_addr);
+                     if (!res.second.has_value()) {
+                         // Clear the allocator and try again. Should succeed unless the total size
+                         // of the program is larger than the config buffer.
+@@ -384,6 +731,10 @@ void SimpleTraceAllocator::allocate_trace_programs_on_subdevice(
+                     regions.outside_tensix_ring = true;
+                 }
+             }
++            if (plan_tensix && !first_program_dispatched && core_type == HalProgrammableCoreType::TENSIX &&
++                binary_separate) {
++                first_tensix_binary = std::make_pair(binary_addr, binary_size);
++            }
+             if (steering != FirstProgramSteering::None && !first_program_dispatched &&
+                 core_type == HalProgrammableCoreType::TENSIX && non_binary_size > 0) {
+                 allocator.pin_region(*rta_addr, /*reserve=*/steering == FirstProgramSteering::Reserve);
+@@ -405,9 +756,6 @@ void SimpleTraceAllocator::allocate_trace_programs_on_subdevice(
+         node.dispatch_metadata.send_binary = !all_binaries_cached;
+         extra_data_[i].finished_sync_count = expected_workers_completed + node.num_workers;
+ 
+-        // Subtract 1 because we don't want to overwrite watcher data for the last program to complete executing.
+-        constexpr uint32_t max_queued_programs = dev_msgs::launch_msg_buffer_num_entries - 1;
+-
+         // Do adjustments to the sync index to ensure we don't overflow the worker launch message buffer. The launch
+         // message buffer is written to after the binary.
+         if (subdevice_launch_window.size() >= max_queued_programs) {
+@@ -432,6 +780,9 @@ void SimpleTraceAllocator::allocate_trace_programs_on_subdevice(
+             binary_sync_idx.has_value() && (!last_stall_idx.has_value() || *binary_sync_idx > *last_stall_idx);
+         if (needs_nonbinary_sync || needs_binary_sync) {
+             uint32_t combined_sync_idx = *merge_syncs(nonbinary_sync_idx, binary_sync_idx);
++            if (!subdevice_launch_window.empty() && combined_sync_idx == subdevice_launch_window.back()) {
++                num_waits_on_previous_++;
++            }
+             node.dispatch_metadata.sync_count = extra_data_[combined_sync_idx].finished_sync_count;
+             if (needs_nonbinary_sync) {
+                 node.dispatch_metadata.stall_first = true;
+diff --git a/tt_metal/impl/dispatch/simple_trace_allocator.hpp b/tt_metal/impl/dispatch/simple_trace_allocator.hpp
+index 45e0051..8374b77 100644
+--- a/tt_metal/impl/dispatch/simple_trace_allocator.hpp
++++ b/tt_metal/impl/dispatch/simple_trace_allocator.hpp
+@@ -9,6 +9,7 @@
+ #include <cstdint>
+ #include <map>
+ #include <optional>
++#include <tuple>
+ #include <utility>
+ #include <vector>
+ 
+@@ -68,11 +69,27 @@ public:
+     //   Reserve: always, unless no other placement exists (then the reservation is dropped). Costs the region's size
+     //            of ring space for the rest of the trace, so later programs may stall where they did not before.
+     enum class FirstProgramSteering { None, Soft, Reserve };
++
++    // Where kernel-config data is placed in the Tensix ring (TT_METAL_TRACE_RING_PLACEMENT). Only placement differs;
++    // the stalls are always derived from the regions actually overwritten, by the same code.
++    //   Stock:              the greedy per-region choice.
++    //   AvoidPreviousWait:  the stock choice for a program unless it makes the program wait for the program just
++    //                       before it, or leaves no free run outside this program's regions large enough for the
++    //                       next program's config; then the candidate placement that does neither (preferring runs
++    //                       that touch a ring end or a reserved region), or the least bad one, is taken. See
++    //                       plan_tensix_placement().
++    enum class PlacementPolicy { Stock, AvoidPreviousWait };
+     void allocate_trace_programs(
+         const Hal& hal,
+         std::vector<TraceNode*>& trace_nodes,
+         bool analyse_first_program = false,
+-        FirstProgramSteering steering = FirstProgramSteering::None);
++        FirstProgramSteering steering = FirstProgramSteering::None,
++        PlacementPolicy placement = PlacementPolicy::Stock);
++
++    // Number of programs whose Tensix placement differs from the stock choice in the last allocate_trace_programs().
++    uint32_t num_replaced_programs() const { return num_replaced_programs_; }
++    // Number of programs whose stall waits for the program launched just before it on its sub-device (any policy).
++    uint32_t num_waits_on_previous() const { return num_waits_on_previous_; }
+ 
+     const FirstProgramPreload& first_program_preload() const { return first_program_preload_; }
+ 
+@@ -126,8 +143,26 @@ private:
+         // slot ending just before each existing region). This is intended for short-lived data
+         // (non-binary entries and binaries that won't be reused later in the trace) so that
+         // long-lived cached binaries can stay packed at the bottom of the buffer.
++        // `forced_addr` (TT_METAL_TRACE_RING_PLACEMENT): evaluate only that placement (its sync_idx is computed
++        // exactly as for any candidate); if it is not a valid placement, the normal search runs instead.
+         std::pair<std::optional<uint32_t>, std::optional<uint32_t>> allocate_region(
+-            uint32_t size, uint32_t trace_idx, uint32_t data_type, uint64_t program_id, bool top_down = false);
++            uint32_t size,
++            uint32_t trace_idx,
++            uint32_t data_type,
++            uint64_t program_id,
++            bool top_down = false,
++            std::optional<uint32_t> forced_addr = std::nullopt);
++
++        // Every placement of `size` bytes that touches an end of the ring or an existing region (either side), in
++        // ascending order: the candidates of both walks of allocate_region.
++        std::vector<uint32_t> candidate_addresses(uint32_t size) const;
++
++        // The largest free run that lies outside every region last used by `trace_idx` and every reserved region,
++        // and touches a ring end or a reserved region. The next program can be placed there as one block without
++        // waiting for `trace_idx`, and doing so leaves the program after it the same kind of run.
++        uint32_t largest_anchored_free_run(uint32_t trace_idx) const;
++        // The largest free run outside every region last used by `trace_idx` and every reserved region.
++        uint32_t largest_free_run(uint32_t trace_idx) const;
+ 
+         void add_region(uint32_t data_type, uint64_t program_id, uint32_t addr) {
+             program_ids_memory_map_[data_type][program_id] = addr;
+@@ -140,7 +175,7 @@ private:
+             }
+         }
+ 
+-        std::optional<uint32_t> get_region(uint32_t data_type, uint64_t program_id) {
++        std::optional<uint32_t> get_region(uint32_t data_type, uint64_t program_id) const {
+             auto it = program_ids_memory_map_[data_type].find(program_id);
+             if (it != program_ids_memory_map_[data_type].end()) {
+                 return it->second;
+@@ -191,9 +226,61 @@ private:
+         std::vector<TraceNode*>& trace_nodes,
+         SubDeviceId sub_device_id,
+         bool analyse_first_program = false,
+-        FirstProgramSteering steering = FirstProgramSteering::None);
++        FirstProgramSteering steering = FirstProgramSteering::None,
++        PlacementPolicy placement = PlacementPolicy::Stock);
++
++    // PlacementPolicy::AvoidPreviousWait: one program's Tensix ring regions.
++    struct TensixRequest {
++        uint32_t trace_idx = 0;
++        uint64_t program_id = 0;
++        uint32_t nonbinary_size = 0;
++        uint32_t binary_size = 0;  // 0: no binary allocated separately in the ring
++        bool binary_top_down = false;
++        // TT_METAL_TRACE_PRELOAD_FIRST steering applied to this program's non-binary region after its allocation.
++        bool pin = false;
++        bool reserve = false;
++        // Stall state before this program (as in allocate_trace_programs_on_subdevice).
++        std::optional<uint32_t> last_stall_idx;
++        std::optional<uint32_t> previous_idx;     // the program launched just before on this sub-device
++        std::optional<uint32_t> window_sync_idx;  // launch-message window sync applied to the binary
++        // A region this program should not overlap where that costs nothing more important ({offset, size}):
++        // with TT_METAL_TRACE_PRELOAD_FIRST steering, the first program's binary for the trace's last program, so
++        // that the first program's binary can be written before the replay barrier too.
++        std::optional<std::pair<uint32_t, uint32_t>> avoid_region;
++        // The next program on this sub-device (nullopt: none).
++        std::optional<uint64_t> next_program_id;
++        uint32_t next_nonbinary_size = 0;
++        uint32_t next_binary_size = 0;
++    };
++    struct TensixPlacement {
++        std::optional<uint32_t> nonbinary_addr;  // nullopt: stock choice
++        std::optional<uint32_t> binary_addr;     // nullopt: stock choice
++    };
++    struct PlacementScore {
++        uint32_t waits_previous = 0;  // the stall issued waits for the program launched just before
++        uint32_t boxed_in = 0;        // no anchored free run left for the next program
++        uint32_t overlaps_avoid = 0;  // overlaps the request's avoid_region
++        uint32_t badness = 0;         // stock badness of the stall issued
++        uint32_t binary_bytes = 0;    // binary bytes sent
++        std::optional<uint32_t> last_stall_idx;  // after this program
++        std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t> key() const {
++            return {waits_previous, boxed_in, overlaps_avoid, badness, binary_bytes};
++        }
++    };
++    static std::optional<PlacementScore> simulate_tensix_placement(
++        RegionAllocator& state,
++        const TensixRequest& request,
++        std::optional<uint32_t> nonbinary_addr,
++        std::optional<uint32_t> binary_addr);
++    static std::vector<TensixPlacement> candidate_tensix_placements(
++        const RegionAllocator& allocator, const TensixRequest& request);
++    // `next`: the next program on the sub-device (nullptr: none); its last_stall_idx is ignored.
++    static TensixPlacement plan_tensix_placement(
++        const RegionAllocator& allocator, const TensixRequest& request, const TensixRequest* next);
+ 
+     std::vector<ExtraData> extra_data_;
++    uint32_t num_replaced_programs_ = 0;
++    uint32_t num_waits_on_previous_ = 0;
+     std::vector<RegionAllocator> region_allocators_;
+     std::vector<uint32_t> ringbuffer_starts_;
+     FirstProgramPreload first_program_preload_;
+diff --git a/tt_metal/llrt/rtoptions.cpp b/tt_metal/llrt/rtoptions.cpp
+index 8b1637c..cb793d5 100644
+--- a/tt_metal/llrt/rtoptions.cpp
++++ b/tt_metal/llrt/rtoptions.cpp
+@@ -189,6 +189,7 @@ enum class EnvVarID {
+     TT_METAL_DISPATCH_PROGRESS_UPDATE_MS,          // Dispatch kernel progress update period in milliseconds
+     TT_METAL_DISPATCH_TELEMETRY_DISABLE,           // Dispatch telemetry
+     TT_METAL_TRACE_PRELOAD_FIRST,                  // Write a replayed trace's first kernel config early
++    TT_METAL_TRACE_RING_PLACEMENT,                 // Trace kernel-config ring placement policy
+ 
+     // ========================================
+     // WATCHER SYSTEM
+@@ -1813,6 +1814,17 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
+             this->trace_preload_first = std::stoul(value);
+             break;
+ 
++        // TT_METAL_TRACE_RING_PLACEMENT
++        // Placement policy of the trace allocator (SimpleTraceAllocator) in the Tensix kernel-config ring.
++        // 0: stock (default). 1: keep the stock placement of a program unless it makes the program wait for the
++        // program launched just before it, or leaves too little contiguous room for the next program's config; then
++        // take a placement that avoids both. Only placement changes; the stalls are derived from the placement by
++        // the same code. Other values are reserved and act as 1. Applies to traces captured while it is set.
++        // Usage: export TT_METAL_TRACE_RING_PLACEMENT=1
++        case EnvVarID::TT_METAL_TRACE_RING_PLACEMENT:
++            this->trace_ring_placement = std::stoul(value);
++            break;
++
+         // ========================================
+         // WATCHER SYSTEM
+         // ========================================
+diff --git a/tt_metal/llrt/rtoptions.hpp b/tt_metal/llrt/rtoptions.hpp
+index dd2a68d..309de92 100644
+--- a/tt_metal/llrt/rtoptions.hpp
++++ b/tt_metal/llrt/rtoptions.hpp
+@@ -450,6 +450,10 @@ class RunTimeOptions {
+     // Trace replay: write the first program's kernel config before the replay barrier (0 off, 1 on, 2 on + steering)
+     uint32_t trace_preload_first = 0;
+ 
++    // Trace allocator placement policy in the Tensix kernel-config ring (0 stock, non-zero: avoid waits on the
++    // program launched just before)
++    uint32_t trace_ring_placement = 0;
++
+     // Using MGD 2.0 syntax for mesh graph descriptor
+     bool use_mesh_graph_descriptor_2_0 = false;
+ 
+@@ -1171,6 +1175,7 @@ public:
+ 
+     bool get_dispatch_telemetry_disabled() const { return dispatch_telemetry_disabled; }
+     uint32_t get_trace_preload_first() const { return trace_preload_first; }
++    uint32_t get_trace_ring_placement() const { return trace_ring_placement; }
+ 
+     // Mesh graph descriptor version accessor
+     bool get_use_mesh_graph_descriptor_2_0() const { return use_mesh_graph_descriptor_2_0; }

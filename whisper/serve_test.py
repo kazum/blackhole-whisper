@@ -1,0 +1,349 @@
+"""Test client for serve.py (stdlib HTTP; numpy / soundfile / soxr only to make test audio).
+
+  python3 serve_test.py ident  [--conc 8] [--limit N] [--out rows.jsonl]   FLEURS ja + en alternating, verbose_json,
+                               ids against the references (g28), client vs server latency, first request per bucket
+  python3 serve_test.py robust                                  bad inputs; after each, a good request must still match
+  python3 serve_test.py auth --key K                            (server started with ASR_API_KEY=K)
+  python3 serve_test.py burst --n 40 --conc 8 [--lang ja]       many requests at once (used around SIGTERM)
+  common: --url http://127.0.0.1:9000  --key K (bearer token sent with every request)
+"""
+import argparse, http.client, io, json, os, socket, sys, threading, time, urllib.parse, uuid
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REF = {"ja": f"{HERE}/cer_debug/g28_ja.jsonl", "en": f"{HERE}/cer_debug/g28_en.jsonl"}
+CLIPS = {"ja": f"{HERE}/fleurs_ja", "en": f"{HERE}/fleurs_en"}
+
+
+def multipart(fields, files):
+    """fields: [(name, value)], files: [(name, filename, bytes)] -> (content type, body)"""
+    b = uuid.uuid4().hex
+    out = io.BytesIO()
+    for k, v in fields:
+        out.write(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+    for k, fn, data in files:
+        out.write(f'--{b}\r\nContent-Disposition: form-data; name="{k}"; filename="{fn}"\r\n'
+                  f'Content-Type: application/octet-stream\r\n\r\n'.encode())
+        out.write(data)
+        out.write(b"\r\n")
+    out.write(f"--{b}--\r\n".encode())
+    return f"multipart/form-data; boundary={b}", out.getvalue()
+
+
+class Client:
+    def __init__(self, url, key=None):
+        u = urllib.parse.urlparse(url)
+        self.host, self.port, self.key = u.hostname, u.port or 80, key
+        self.conn = None
+
+    def req(self, method, path, body=None, ctype=None, headers=None, key=Ellipsis):
+        h = dict(headers or {})
+        k = self.key if key is Ellipsis else key
+        if k is not None:
+            h["Authorization"] = f"Bearer {k}"
+        if ctype:
+            h["Content-Type"] = ctype
+        for attempt in range(2):
+            if self.conn is None:
+                self.conn = http.client.HTTPConnection(self.host, self.port, timeout=300)
+            try:
+                t = time.perf_counter()
+                self.conn.request(method, path, body=body, headers=h)
+                r = self.conn.getresponse()
+                data = r.read()
+                ms = (time.perf_counter() - t) * 1e3
+                if r.getheader("Connection", "").lower() == "close":
+                    self.conn.close(); self.conn = None
+                return r.status, data, ms, r.getheader("Content-Type")
+            except (ConnectionError, http.client.HTTPException, OSError):
+                self.conn.close(); self.conn = None
+                if attempt:
+                    raise
+
+    def transcribe(self, data, lang=None, fmt="verbose_json", extra=(), fn="a.wav", key=Ellipsis):
+        f = [("model", "whisper-1"), ("response_format", fmt)] + ([("language", lang)] if lang else []) + list(extra)
+        ct, body = multipart(f, [("file", fn, data)] if data is not None else [])
+        return self.req("POST", "/v1/audio/transcriptions", body, ct, key=key)
+
+    def health(self):
+        s, d, _, _ = self.req("GET", "/health")
+        return s, json.loads(d)
+
+
+def pct(v, q):
+    return float(np.percentile(v, q)) if len(v) else float("nan")
+
+
+def load_refs():
+    return {l: {r["file"]: r["ids"] for r in map(json.loads, open(p))} for l, p in REF.items()}
+
+
+def items(limit=None):
+    ms = {l: json.load(open(f"{CLIPS[l]}/meta.json"))[:limit] for l in ("ja", "en")}
+    out = [x for pair in zip(*[[(l, m["file"]) for m in ms[l]] for l in ("ja", "en")]) for x in pair]
+    n = min(len(v) for v in ms.values())
+    out += [(l, m["file"]) for l in ("ja", "en") for m in ms[l][n:]]
+    return out
+
+
+def ident(a):
+    refs = load_refs()
+    todo = items(a.limit)
+    data = {(l, f): open(f"{CLIPS[l]}/{f}", "rb").read() for l, f in todo}
+    print("health before:", Client(a.url, a.key).health()[1], flush=True)
+    rows, lock, nxt = [], threading.Lock(), [0]
+
+    def run():
+        c = Client(a.url, a.key)
+        while True:
+            with lock:
+                if nxt[0] >= len(todo):
+                    return
+                i = nxt[0]; nxt[0] += 1
+            l, f = todo[i]
+            t_send = time.time()
+            s, d, ms, _ = c.transcribe(data[(l, f)], l)
+            r = dict(i=i, lang=l, file=f, status=s, client_ms=ms, t_send=t_send)
+            if s == 200:
+                j = json.loads(d)
+                r.update(ids=j["ids"], hyp=j["text"], srv=j["server"], dur=j["duration"])
+            else:
+                r["body"] = d[:300].decode("utf-8", "replace")
+            with lock:
+                rows.append(r)
+    t0 = time.perf_counter()
+    th = [threading.Thread(target=run) for _ in range(a.conc)]
+    [t.start() for t in th]
+    [t.join() for t in th]
+    el = time.perf_counter() - t0
+    rows.sort(key=lambda r: r["i"])
+    print("health after:", Client(a.url, a.key).health()[1], flush=True)
+    if a.out:
+        with open(a.out, "w") as fo:
+            for r in rows:
+                fo.write(json.dumps(r, ensure_ascii=False) + "\n")
+    bad = [r for r in rows if r["status"] != 200]
+    print(f"IDENT {len(rows)} requests in {el:.1f} s with {a.conc} client(s) ({len(rows) / el:.1f} req/s); non-200: {len(bad)} "
+          + (str([(r['file'], r['status'], r['body'][:100]) for r in bad[:5]]) if bad else ""))
+    for l in ("ja", "en"):
+        rs = [r for r in rows if r["lang"] == l and r["status"] == 200]
+        same = sum(r["ids"] == refs[l].get(r["file"]) for r in rs)
+        diff = [r["file"] for r in rs if r["ids"] != refs[l].get(r["file"])]
+        print(f"IDENT {l}: ids identical on {same}/{len([r for r in rows if r['lang'] == l])} (reference {os.path.basename(REF[l])})"
+              + (f" differ: {diff[:10]}" if diff else ""))
+        if not rs:
+            continue
+        cm = [r["client_ms"] for r in rs]
+        g = lambda k: [r["srv"][k] for r in rs]
+        print(f"LAT {l} client ms: median {pct(cm, 50):.2f} p95 {pct(cm, 95):.2f} p99 {pct(cm, 99):.2f} max {max(cm):.2f} | "
+              f"server wall_ms: median {pct(g('wall_ms'), 50):.2f} p95 {pct(g('wall_ms'), 95):.2f} p99 {pct(g('wall_ms'), 99):.2f}")
+        ov = [r["client_ms"] - r["srv"]["wall_ms"] for r in rs]
+        out = [r["client_ms"] - r["srv"]["handler_ms"] for r in rs]
+        rest = [r["srv"]["handler_ms"] - r["srv"]["recv_ms"] - r["srv"]["decode_ms"] - r["srv"]["queue_ms"] - r["srv"]["worker_ms"] for r in rs]
+        wo = [r["srv"]["worker_ms"] - r["srv"]["wall_ms"] for r in rs]
+        print(f"LAT {l} medians ms: client - wall {pct(ov, 50):.3f} (p95 {pct(ov, 95):.3f}) = outside handler {pct(out, 50):.3f} + multipart read {pct(g('recv_ms'), 50):.3f}"
+              f" + audio decode {pct(g('decode_ms'), 50):.3f} + queue {pct(g('queue_ms'), 50):.3f} (p95 {pct(g('queue_ms'), 95):.3f}) + worker beyond transcribe {pct(wo, 50):.3f}"
+              f" + response build / wake-up {pct(rest, 50):.3f} | pipeline medians feat {pct(g('feat_ms'), 50):.2f} enc {pct(g('enc_ms'), 50):.2f}"
+              f" prefix {pct(g('prefix_ms'), 50):.2f} loop {pct(g('loop_ms'), 50):.2f} tokens {pct(g('tokens'), 50):.0f}")
+        # first request of each front-end bucket vs the rest of that bucket (warm-up check)
+        by = {}
+        for r in rs:
+            by.setdefault(r["srv"]["fe_frames"], []).append(r)
+        parts = []
+        for m in sorted(by):
+            v = by[m]
+            f0 = v[0]["srv"]
+            rest_w = [r["srv"]["wall_ms"] for r in v[1:]]
+            rest_e = [r["srv"]["enc_ms"] + r["srv"]["prefix_ms"] for r in v[1:]]
+            parts.append(f"{m}: n={len(v)} first wall {f0['wall_ms']:.1f} (enc+prefix {f0['enc_ms'] + f0['prefix_ms']:.2f}) vs rest median "
+                         f"{pct(rest_w, 50):.1f} ({pct(rest_e, 50):.2f}) max {max(rest_w) if rest_w else float('nan'):.1f}")
+        print(f"FIRST {l} per bucket: " + " | ".join(parts))
+        gu = [r for r in rs if r["srv"].get("guard") or r["srv"].get("fallback") or r["srv"].get("rewinds")]
+        print(f"PATHS {l}: guard fired {sum(1 for r in rs if r['srv'].get('guard'))}, fallback {sum(1 for r in rs if r['srv'].get('fallback'))}, "
+              f"rewinds {sum(r['srv'].get('rewinds', 0) for r in rs)} ({[r['file'] for r in gu][:5]})")
+    return 0 if not bad and all(r["ids"] == load_refs()[r["lang"]].get(r["file"]) for r in rows if r["status"] == 200) else 1
+
+
+def wav_bytes(x, sr, fmt="WAV", subtype=None):
+    import soundfile as sf
+    b = io.BytesIO()
+    sf.write(b, x, sr, format=fmt, subtype=subtype)
+    return b.getvalue()
+
+
+def robust(a):
+    import soundfile as sf, soxr
+    refs = load_refs()
+    c = Client(a.url, a.key)
+    good_f = "f0000.wav"
+    good = open(f"{CLIPS['ja']}/{good_f}", "rb").read()
+    x, sr = sf.read(f"{CLIPS['ja']}/{good_f}", dtype="float32")
+    res = []
+
+    def check_good(tag):
+        s, d, ms, _ = c.transcribe(good, "ja")
+        ok = s == 200 and json.loads(d)["ids"] == refs["ja"][good_f]
+        return f"next good request {s} {'ids identical' if ok else 'IDS DIFFER'}", ok
+
+    def case(name, want, s, d, ms):
+        try:
+            j = json.loads(d)
+            msg = j["error"]["message"] if "error" in j else (j.get("text", "")[:40])
+        except Exception:  # noqa
+            msg = d[:60].decode("utf-8", "replace")
+        g, ok = check_good(name)
+        passed = (s in want if isinstance(want, tuple) else s == want) and ok
+        res.append(passed)
+        print(f"ROBUST {'PASS' if passed else 'FAIL'} {name}: status {s} (want {want}) {ms:.1f} ms | {msg[:110]!r} | {g}", flush=True)
+
+    long31 = np.concatenate([x] * 4)[:31 * 16000]
+    case("non-audio bytes", 415, *c.transcribe(os.urandom(5000), "ja")[:2], 0)
+    case("text file", 415, *c.transcribe(b"hello world, this is not audio\n" * 30, "ja", fn="a.txt")[:2], 0)
+    case("empty file", 400, *c.transcribe(b"", "ja")[:2], 0)
+    case("missing file", 400, *c.transcribe(None, "ja")[:2], 0)
+    case("language fr", 400, *c.transcribe(good, "fr")[:2], 0)
+    case("response_format srt", 400, *c.transcribe(good, "ja", fmt="srt")[:2], 0)
+    case("response_format vtt", 400, *c.transcribe(good, "ja", fmt="vtt")[:2], 0)
+    case("timestamp_granularities", 400, *c.transcribe(good, "ja", extra=[("timestamp_granularities[]", "word")])[:2], 0)
+    case("prompt", 400, *c.transcribe(good, "ja", extra=[("prompt", "hello")])[:2], 0)
+    case("temperature 0.5", 400, *c.transcribe(good, "ja", extra=[("temperature", "0.5")])[:2], 0)
+    s, d, ms, ct = c.transcribe(good, "ja", extra=[("temperature", "0")], fmt="json")
+    case(f"temperature 0, json ({ct})", 200, s, d, ms)
+    s, d, ms, ct = c.transcribe(good, "ja", fmt="text")
+    print(f"ROBUST text format: status {s} content-type {ct} body {d[:60].decode('utf-8', 'replace')!r}...")
+    case("text format", 200, s, b"{}", ms)
+    s, d, ms, ct = c.transcribe(good, None, fmt="json")
+    case("no language (server default)", 200, s, d, ms)
+    case("31 s audio", 413, *c.transcribe(wav_bytes(long31, 16000), "ja")[:3])
+    s, d, ms, _ = c.transcribe(wav_bytes(long31[:30 * 16000], 16000), "ja")
+    case(f"30.0 s audio (fe_frames {json.loads(d)['server']['fe_frames'] if s == 200 else '-'})", 200, s, d, ms)
+    case("0.05 s audio", 400, *c.transcribe(wav_bytes(x[:800], 16000), "ja")[:3])
+    case("0.2 s audio", 200, *c.transcribe(wav_bytes(x[:3200], 16000), "ja")[:3])
+    case("silence 5 s", 200, *c.transcribe(wav_bytes(np.zeros(80000, np.float32), 16000), "ja")[:3])
+    xn = x.copy(); xn[100] = np.nan
+    case("NaN sample (float wav)", 400, *c.transcribe(wav_bytes(xn, 16000, subtype="FLOAT"), "ja")[:3])
+    # formats: lossless ones must give the reference ids
+    ref_ids = refs["ja"][good_f]
+    for name, data in [("WAV float32", wav_bytes(x, 16000, subtype="FLOAT")), ("FLAC 16 kHz", wav_bytes(x, 16000, "FLAC")),
+                       ("OGG Vorbis", wav_bytes(x, 16000, "OGG", "VORBIS")), ("OGG Opus 48k", wav_bytes(soxr.resample(x, 16000, 48000), 48000, "OGG", "OPUS")),
+                       ("MP3 16 kHz", wav_bytes(x, 16000, "MP3", "MPEG_LAYER_III")), ("MP3 44.1k", wav_bytes(soxr.resample(x, 16000, 44100), 44100, "MP3", "MPEG_LAYER_III")),
+                       ("AIFF", wav_bytes(x, 16000, "AIFF", "PCM_16")),
+                       ("stereo 44.1 kHz", wav_bytes(np.stack([soxr.resample(x, 16000, 44100)] * 2, 1), 44100, subtype="PCM_16")),
+                       ("stereo 16 kHz L=R", wav_bytes(np.stack([x, x], 1), 16000, subtype="FLOAT")),
+                       ("8 kHz", wav_bytes(soxr.resample(x, 16000, 8000), 8000, subtype="PCM_16"))]:
+        s, d, ms, _ = c.transcribe(data, "ja")
+        if s == 200:
+            j = json.loads(d)
+            same = j["ids"] == ref_ids
+            print(f"ROBUST format {name}: {len(data)} B -> status 200, rate {j['server']['input_rate']} ch {j['server']['input_channels']}, "
+                  f"duration {j['duration']}, ids {'IDENTICAL to the reference' if same else 'differ'}; text {j['text'][:60]!r}", flush=True)
+        else:
+            print(f"ROBUST format {name}: status {s} {d[:150]!r}", flush=True)
+    # 404 / 405
+    s, d, ms, _ = c.req("GET", "/v1/audio/transcriptions")
+    case("GET on the endpoint", 405, s, d, ms)
+    s, d, ms, _ = c.req("GET", "/nope")
+    case("unknown path", 404, s, d, ms)
+    s, d, ms, _ = c.req("POST", "/v1/audio/transcriptions", b"abc", "application/json")
+    case("not multipart", 400, s, d, ms)
+    # oversized upload: by Content-Length, and chunked (no length)
+    big = os.urandom(65 * 1024 * 1024)
+    t = time.perf_counter()
+    try:
+        s, d, ms, _ = c.transcribe(big, "ja")
+    except Exception as e:  # noqa  (the server may answer and close while we still send)
+        s, d, ms = f"client error {type(e).__name__}", b"{}", (time.perf_counter() - t) * 1e3
+    case("65 MB upload (Content-Length)", (413, "client error BrokenPipeError", "client error ConnectionResetError"), s, d, ms)
+    ct, body = multipart([("language", "ja")], [("file", "big.wav", big)])
+    cc = http.client.HTTPConnection(c.host, c.port, timeout=60)
+    t = time.perf_counter()
+    try:
+        cc.request("POST", "/v1/audio/transcriptions", body=(body[i:i + (1 << 20)] for i in range(0, len(body), 1 << 20)),
+                   headers={"Content-Type": ct, **({"Authorization": f"Bearer {a.key}"} if a.key else {})}, encode_chunked=True)
+        r = cc.getresponse(); s, d = r.status, r.read()
+    except Exception as e:  # noqa  (the server may close while we still send)
+        s, d = f"client error {type(e).__name__}", b"{}"
+    cc.close()
+    case("65 MB upload (chunked)", (413, "client error BrokenPipeError", "client error ConnectionResetError"), s, d, (time.perf_counter() - t) * 1e3)
+    # client that disconnects mid-upload
+    for cut in (1000, 200000):
+        sk = socket.create_connection((c.host, c.port))
+        ct, body = multipart([("language", "ja")], [("file", "x.wav", good)])
+        hdr = (f"POST /v1/audio/transcriptions HTTP/1.1\r\nHost: x\r\nContent-Type: {ct}\r\nContent-Length: {len(body)}\r\n"
+               + (f"Authorization: Bearer {a.key}\r\n" if a.key else "") + "\r\n").encode()
+        sk.sendall(hdr + body[:cut])
+        time.sleep(0.2)
+        sk.close()
+        time.sleep(0.3)
+        g, ok = check_good("disconnect")
+        res.append(ok)
+        print(f"ROBUST {'PASS' if ok else 'FAIL'} client disconnects after {cut} of {len(body)} body bytes | {g}", flush=True)
+    # half-open: headers only, then silence while another client is served
+    sk = socket.create_connection((c.host, c.port))
+    sk.sendall(f"POST /v1/audio/transcriptions HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data; boundary=zz\r\nContent-Length: 999999\r\n\r\n".encode())
+    g, ok = check_good("stalled client")
+    sk.close()
+    res.append(ok)
+    print(f"ROBUST {'PASS' if ok else 'FAIL'} stalled upload on another connection | {g}", flush=True)
+    print("health:", c.health()[1])
+    print(f"ROBUST {sum(res)}/{len(res)} passed")
+    return 0 if all(res) else 1
+
+
+def auth(a):
+    refs = load_refs()
+    good = open(f"{CLIPS['en']}/f0000.wav", "rb").read()
+    c = Client(a.url, None)
+    out = []
+    for name, k, want in [("no token", None, 401), ("wrong token", a.key + "x", 401), ("prefix of the token", a.key[:-1], 401),
+                          ("empty token", "", 401), ("right token", a.key, 200)]:
+        s, d, ms, _ = c.transcribe(good, "en", key=k)
+        ok = s == want and (s != 200 or json.loads(d)["ids"] == refs["en"]["f0000.wav"])
+        out.append(ok)
+        print(f"AUTH {'PASS' if ok else 'FAIL'} {name}: status {s} (want {want}) {d[:100]!r}", flush=True)
+    s, d, _, _ = c.req("GET", "/health", key=None)
+    print(f"AUTH /health without token: {s}")
+    print(f"AUTH {sum(out)}/{len(out)} passed")
+    return 0 if all(out) else 1
+
+
+def burst(a):
+    l = a.lang
+    files = sorted(m["file"] for m in json.load(open(f"{CLIPS[l]}/meta.json")))[:a.n]
+    data = [open(f"{CLIPS[l]}/{f}", "rb").read() for f in files]
+    st, lock, nxt = [], threading.Lock(), [0]
+
+    def run():
+        c = Client(a.url, a.key)
+        while True:
+            with lock:
+                if nxt[0] >= len(data):
+                    return
+                i = nxt[0]; nxt[0] += 1
+            t = time.time()
+            try:
+                s, d, ms, _ = c.transcribe(data[i], l, fmt="json")
+            except Exception as e:  # noqa
+                s, ms = f"conn:{type(e).__name__}", 0
+            with lock:
+                st.append((t, s, ms))
+    th = [threading.Thread(target=run) for _ in range(a.conc)]
+    [t.start() for t in th]
+    [t.join() for t in th]
+    import collections
+    print(f"BURST {len(st)} requests: {dict(collections.Counter(str(s) for _, s, _ in st))}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("mode", choices=("ident", "robust", "auth", "burst"))
+    ap.add_argument("--url", default="http://127.0.0.1:9000")
+    ap.add_argument("--key", default=os.environ.get("ASR_TEST_KEY"))
+    ap.add_argument("--conc", type=int, default=1)
+    ap.add_argument("--limit", type=int)
+    ap.add_argument("--out")
+    ap.add_argument("--n", type=int, default=40)
+    ap.add_argument("--lang", default="ja")
+    a = ap.parse_args()
+    sys.exit({"ident": ident, "robust": robust, "auth": auth, "burst": burst}[a.mode](a))

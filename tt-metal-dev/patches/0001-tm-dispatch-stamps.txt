@@ -1,0 +1,14 @@
+0001-tm-dispatch-stamps (measurement only, not for upstream)
+
+Wall-clock stamps of dispatcher events, written to unused L1 of the dispatch core (0x150000, above the dispatch and
+dispatch_s buffers, which end near 0xB5000 on Blackhole with one CQ). New header tm_stamp.h.
+  dispatch_d (cq_dispatch.cpp): every command entry (0x1cc, cc = CQDispatchCmdId), every satisfied wait
+    (0x2.. with wait flags and count), notify to dispatch_s after its write barrier (0x300), end of a write to host (0x400).
+  dispatch_s (cq_dispatch_subordinate.cpp): go command seen (0x11ss, ss = go signal byte), notify from dispatch_d seen
+    (0x1200), all workers done (0x13ss), go multicast issued (0x14ss).
+Layout: [0] magic 0x544D5354, [1] dispatch_d NOC xy, [2] prefetcher xy, [3] dispatch_s seen, [4]/[5] entry counts;
+entries (tag, tick) at +0x100 (dispatch_d) and +0x10100 (dispatch_s), 8192 each, ring.
+Read with ttnn.cluster.read_from_core at the dispatch core (found from a worker's go message, whisper/stamp_probe.py)
+and analysed on the host.
+Apply to a runtime copy: cd <copy root> && patch -p0 < 0001-tm-dispatch-stamps.patch (paths relative to the root;
+tm_stamp.h is created). Use with TT_METAL_RUNTIME_ROOT=<copy> TT_METAL_CACHE=<own cache>.

@@ -1,0 +1,29 @@
+# data, models and caches are fetched or generated, never committed
+__pycache__/
+*.pyc
+*.pt
+*.wav
+*.flac
+*.mp3
+*.parquet
+*.so
+.device.lock
+whisper/fleurs_*/
+whisper/heldout/
+whisper/corpora/
+whisper/cache/
+whisper/generated/
+whisper/tt-metal-sparse/
+whisper/snap/
+# run outputs, and the reference id files copied from the submodule whisper/refdata (docs/SETUP.md, section 5)
+whisper/cer_debug/*.jsonl
+# token counts and vocabulary lists copied from whisper/refdata or written by vocab_plan.py
+whisper/vocab/counts_*.npy
+whisper/vocab/keep_*_[0-9]*.json
+whisper/out/
+# optional tt-metal source build: only the patches and helpers are tracked
+tt-metal-dev/*
+!tt-metal-dev/patches/
+!tt-metal-dev/build.sh
+!tt-metal-dev/env_build.sh
+!tt-metal-dev/README.md

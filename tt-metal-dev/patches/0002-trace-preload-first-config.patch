@@ -1,0 +1,1336 @@
+diff --git a/tests/tt_metal/tt_metal/dispatch/dispatch_util/test_simple_trace_allocator.cpp b/tests/tt_metal/tt_metal/dispatch/dispatch_util/test_simple_trace_allocator.cpp
+index 6397b66d..08a40e09 100644
+--- a/tests/tt_metal/tt_metal/dispatch/dispatch_util/test_simple_trace_allocator.cpp
++++ b/tests/tt_metal/tt_metal/dispatch/dispatch_util/test_simple_trace_allocator.cpp
+@@ -962,4 +962,100 @@ TEST_F(SimpleTraceAllocatorDeviceFixture, NonTensixBinaryInConfigLargeSequence)
+     }
+ }
+ 
++// --- TT_METAL_TRACE_PRELOAD_FIRST: first-program analysis ---
++
++namespace {
++uint32_t tensix_index(const Hal& hal) { return hal.get_programmable_core_type_index(HalProgrammableCoreType::TENSIX); }
++}  // namespace
++
++TEST_F(SimpleTraceAllocatorDeviceFixture, FirstProgramPreloadSingleProgramNotPossible) {
++    // One program: the program still running at the end of a replay is the first program itself.
++    auto specs = make_program_specs_for_index(tensix_index(hal_), 32, 16);
++    std::vector<TraceNode> trace_nodes = {make_trace_node(specs, SubDeviceId{0}, 1)};
++    auto ptrs = make_trace_node_ptrs(trace_nodes);
++    auto allocator = make_allocator(256);
++    allocator.allocate_trace_programs(hal_, ptrs, /*analyse_first_program=*/true);
++    const auto& fp = allocator.first_program_preload();
++    ASSERT_TRUE(fp.analysed);
++    EXPECT_FALSE(fp.nonbinary_wait_pos.has_value());
++    EXPECT_FALSE(fp.full_wait_pos.has_value());
++}
++
++TEST_F(SimpleTraceAllocatorDeviceFixture, FirstProgramPreloadTwoDistinctPrograms) {
++    // Regions as in TwoDistinctPrograms: P0 non-binary 224, binary 208; P1 non-binary 176, binary 160: disjoint, so
++    // the next replay's P0 config may be written once P0 of this replay is done, while P1 runs.
++    auto specs = make_program_specs_for_index(tensix_index(hal_), 32, 16);
++    std::vector<TraceNode> trace_nodes = {
++        make_trace_node(specs, SubDeviceId{0}, 1), make_trace_node(specs, SubDeviceId{0}, 1)};
++    auto ptrs = make_trace_node_ptrs(trace_nodes);
++    auto allocator = make_allocator(256);
++    allocator.allocate_trace_programs(hal_, ptrs, /*analyse_first_program=*/true);
++    const auto& fp = allocator.first_program_preload();
++    ASSERT_TRUE(fp.analysed);
++    EXPECT_EQ(fp.nonbinary_addr, 224u);
++    EXPECT_EQ(fp.binary_addr, 208u);
++    EXPECT_TRUE(fp.binary_resident);
++    EXPECT_EQ(fp.nonbinary_wait_pos, std::optional<uint32_t>(0));
++    EXPECT_EQ(fp.full_wait_pos, std::optional<uint32_t>(0));
++    ASSERT_EQ(fp.finished_sync_count.size(), 2u);
++    EXPECT_EQ(fp.finished_sync_count[0], 1u);
++    EXPECT_EQ(fp.finished_sync_count[1], 2u);
++}
++
++TEST_F(SimpleTraceAllocatorDeviceFixture, FirstProgramPreloadSameProgramTwice) {
++    // The second launch reuses the first one's binary in place: resident, but never written early (it may run).
++    auto specs = make_program_specs_for_index(tensix_index(hal_), 32, 16);
++    auto shared_program = make_program(specs);
++    std::vector<TraceNode> trace_nodes = {
++        make_trace_node(specs, SubDeviceId{0}, 1, shared_program),
++        make_trace_node(specs, SubDeviceId{0}, 1, shared_program)};
++    auto ptrs = make_trace_node_ptrs(trace_nodes);
++    auto allocator = make_allocator(256);
++    allocator.allocate_trace_programs(hal_, ptrs, /*analyse_first_program=*/true);
++    const auto& fp = allocator.first_program_preload();
++    ASSERT_TRUE(fp.analysed);
++    EXPECT_TRUE(fp.binary_resident);
++    EXPECT_EQ(fp.nonbinary_wait_pos, std::optional<uint32_t>(0));
++    EXPECT_FALSE(fp.full_wait_pos.has_value());
++}
++
++TEST_F(SimpleTraceAllocatorDeviceFixture, FirstProgramPreloadLastProgramOverlapsWithoutSteering) {
++    // Eight programs of 32 B non-binary config in a 512 B ring: the eighth reuses the stale top slot of the first, so
++    // its config cannot be written early; with steering the eighth goes to free space below and it can.
++    auto specs = make_program_specs_for_index(tensix_index(hal_), 32, 0);
++    for (auto steering :
++         {SimpleTraceAllocator::FirstProgramSteering::None,
++          SimpleTraceAllocator::FirstProgramSteering::Soft,
++          SimpleTraceAllocator::FirstProgramSteering::Reserve}) {
++        const bool steer = steering != SimpleTraceAllocator::FirstProgramSteering::None;
++        std::vector<TraceNode> trace_nodes;
++        for (int i = 0; i < 8; i++) {
++            trace_nodes.push_back(make_trace_node(specs, SubDeviceId{0}, 1));
++        }
++        auto ptrs = make_trace_node_ptrs(trace_nodes);
++        auto allocator = make_allocator(512);
++        allocator.allocate_trace_programs(hal_, ptrs, /*analyse_first_program=*/true, steering);
++        const auto& fp = allocator.first_program_preload();
++        ASSERT_TRUE(fp.analysed);
++        const uint32_t last_addr = trace_nodes[7].dispatch_metadata.nonbinary_kernel_config_addrs[tensix_index(hal_)].addr;
++        if (!steer) {
++            EXPECT_EQ(last_addr, 480u);
++            EXPECT_FALSE(fp.nonbinary_wait_pos.has_value());
++        } else {
++            EXPECT_NE(last_addr, 480u);
++            EXPECT_EQ(fp.nonbinary_wait_pos, std::optional<uint32_t>(0));
++        }
++    }
++}
++
++TEST_F(SimpleTraceAllocatorDeviceFixture, FirstProgramPreloadNotAnalysedForTwoSubDevices) {
++    auto specs = make_program_specs_for_index(tensix_index(hal_), 32, 16);
++    std::vector<TraceNode> trace_nodes = {
++        make_trace_node(specs, SubDeviceId{0}, 1), make_trace_node(specs, SubDeviceId{1}, 1)};
++    auto ptrs = make_trace_node_ptrs(trace_nodes);
++    auto allocator = make_allocator(256);
++    allocator.allocate_trace_programs(hal_, ptrs, /*analyse_first_program=*/true);
++    EXPECT_FALSE(allocator.first_program_preload().analysed);
++}
++
+ }  // namespace tt::tt_metal
+diff --git a/tt_metal/distributed/fd_mesh_command_queue.cpp b/tt_metal/distributed/fd_mesh_command_queue.cpp
+index 85728ce3..891bccab 100644
+--- a/tt_metal/distributed/fd_mesh_command_queue.cpp
++++ b/tt_metal/distributed/fd_mesh_command_queue.cpp
+@@ -17,6 +17,7 @@
+ #include <functional>
+ #include <mutex>
+ #include <optional>
++#include <string>
+ #include <type_traits>
+ #include <utility>
+ 
+@@ -427,6 +428,10 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
+     TT_FATAL(
+         program_binary_status != ProgramBinaryStatus::NotSent,
+         "Expected program binaries to be written to the MeshDevice.");
++    if (!trace_id_.has_value()) {
++        // An eager program writes the kernel-config ring.
++        this->invalidate_trace_preload_predecessor();
++    }
+ 
+     // Compute number of workers being used for this workload.
+     uint32_t num_workers = 0;
+@@ -669,6 +674,7 @@ void FDMeshCommandQueue::enqueue_write_shard_to_core(
+ 
+     in_use_ = true;
+     TT_FATAL(!trace_id_.has_value(), "Writes are not supported during trace capture.");
++    this->invalidate_trace_preload_predecessor();
+     ScopedTransferStats transfer_stats(
+         *this,
+         HostTransferCategory::CoreWriteFastDispatch,
+@@ -715,6 +721,7 @@ void FDMeshCommandQueue::enqueue_write_dram_core_counter(
+ 
+     in_use_ = true;
+     TT_FATAL(!trace_id_.has_value(), "Writes are not supported during trace capture.");
++    this->invalidate_trace_preload_predecessor();
+ 
+     sub_device_ids = buffer_dispatch::select_sub_device_ids(mesh_device_, sub_device_ids);
+ 
+@@ -850,6 +857,7 @@ void FDMeshCommandQueue::throw_if_reader_failed() {
+ 
+ void FDMeshCommandQueue::finish_nolock(ttsl::Span<const SubDeviceId> sub_device_ids) {
+     ZoneScopedN("FDMeshCommandQueue::finish_nolock");
++    this->invalidate_trace_preload_predecessor();
+ 
+     if (this->get_target_device_type() == tt::TargetDevice::Mock ||
+         this->get_target_device_type() == tt::TargetDevice::Emule) {
+@@ -946,6 +954,7 @@ bool FDMeshCommandQueue::write_shard_to_device(
+ #endif
+ 
+     in_use_ = true;
++    this->invalidate_trace_preload_predecessor();
+     sub_device_ids = buffer_dispatch::select_sub_device_ids(mesh_device_, sub_device_ids);
+     return buffer_dispatch::write_to_device_buffer(
+         src,
+@@ -1298,6 +1307,7 @@ void FDMeshCommandQueue::reset_worker_state(
+     const std::vector<std::pair<CoreRangeSet, uint32_t>>& core_go_message_mapping,
+     ttsl::Span<const uint32_t> workers_per_sub_device) {
+     TT_FATAL(!any_cq_capturing_trace(), "Cannot reset worker state during trace capture");
++    this->invalidate_trace_preload_predecessor();
+     // The launch message ring buffer and the worker GO mailboxes are shared across hardware CQs, and only the
+     // CQ that is passed reset_launch_msg_state resets them. Nothing orders that reset against worker programs
+     // still outstanding on the other CQs, so drain this CQ before the resetting CQ remaps the mailboxes. The
+@@ -1630,7 +1640,8 @@ void FDMeshCommandQueue::enqueue_trace(const MeshTraceId& trace_id, bool blockin
+     TT_FATAL(!trace_id_.has_value(), "Trace replay is not supported during trace capture.");
+     in_use_ = true;
+     auto trace_inst = mesh_device_->get_mesh_trace(trace_id);
+-    submit_replay_buffer(trace_inst->desc->descriptors, trace_inst->desc->sub_device_ids, *trace_inst->mesh_buffer);
++    submit_replay_buffer(
++        trace_inst->desc->descriptors, trace_inst->desc->sub_device_ids, *trace_inst->mesh_buffer, trace_inst->desc);
+     if (blocking) {
+         this->finish_nolock();
+     }
+@@ -1792,7 +1803,8 @@ void FDMeshCommandQueue::drain_device_work() {
+ void FDMeshCommandQueue::submit_replay_buffer(
+     const std::unordered_map<SubDeviceId, TraceWorkerDescriptor>& worker_descriptors,
+     const std::vector<SubDeviceId>& sub_device_ids,
+-    const MeshBuffer& buffer) {
++    const MeshBuffer& buffer,
++    const std::shared_ptr<MeshTraceDescriptor>& trace_desc) {
+     const auto num_sub_devices = static_cast<uint32_t>(sub_device_ids.size());
+     auto& sub_device_cq_owner = cq_shared_state_->sub_device_cq_owner;
+     for (auto sub_device_id : sub_device_ids) {
+@@ -1811,13 +1823,44 @@ void FDMeshCommandQueue::submit_replay_buffer(
+         buffer.num_pages(),
+         buffer.address());
+ 
+-    for (auto* device : mesh_device_->impl().get_devices()) {
++    // TT_METAL_TRACE_PRELOAD_FIRST: a trace captured with the option holds its first program's config commands
++    // separately; they are issued here on every replay. They go before the replay barrier only if the previous work
++    // on this CQ was a replay of this same trace (same descriptor, same sub-device manager, and not one fetch-queue
++    // entry published on any device since): then the kernel-config ring is as that replay left it, and capture
++    // checked that the regions written are disjoint from those of every program still running.
++    const auto devices = mesh_device_->impl().get_devices();
++    const MeshTraceDescriptor::FirstProgramPrologue* prologue =
++        (trace_desc != nullptr && trace_desc->first_program_prologue.has_value()) ? &*trace_desc->first_program_prologue
++                                                                                  : nullptr;
++    bool early = false;
++    const bool never_early = (mesh_device_->impl().metal_env().get_rtoptions().get_trace_preload_first() & 16) != 0;
++    if (prologue != nullptr && trace_preload_predecessor_.has_value() && !never_early) {
++        const auto& predecessor = *trace_preload_predecessor_;
++        early = predecessor.trace_desc.lock() == trace_desc &&
++                predecessor.sub_device_manager_id == mesh_device_->get_active_sub_device_manager_id() &&
++                predecessor.fetch_entries_written.size() == devices.size();
++        for (size_t i = 0; early && i < devices.size(); i++) {
++            early = host_cq(*devices[i], id_).fetch_entries_written() == predecessor.fetch_entries_written[i];
++        }
++    }
++    this->invalidate_trace_preload_predecessor();
++    std::optional<trace_dispatch::TracePrologue> trace_prologue;
++    if (prologue != nullptr) {
++        trace_prologue = trace_dispatch::TracePrologue{
++            .commands = early ? &prologue->early : &prologue->full,
++            .entry_sizes = early ? &prologue->early_entry_sizes : &prologue->full_entry_sizes,
++            .before_barrier = early,
++            .wait_count = early ? prologue->early_wait_count : std::nullopt};
++    }
++
++    for (auto* device : devices) {
+         trace_dispatch::issue_trace_commands(
+             mesh_device_,
+             host_cq(*device, id_),
+             dispatch_md,
+             expected_num_workers_completed_,
+-            cq_shared_state_->worker_launch_message_buffer_state);
++            cq_shared_state_->worker_launch_message_buffer_state,
++            trace_prologue.has_value() ? &*trace_prologue : nullptr);
+     }
+ 
+     // The replayed exec buffer bypasses normal host cache tracking, so subsequent program enqueues must start from an
+@@ -1829,10 +1872,23 @@ void FDMeshCommandQueue::submit_replay_buffer(
+         cq_shared_state_->worker_launch_message_buffer_state,
+         config_buffer_mgr_,
+         expected_num_workers_completed_);
++
++    if (prologue != nullptr) {
++        TracePreloadPredecessor predecessor{
++            .trace_desc = trace_desc,
++            .sub_device_manager_id = mesh_device_->get_active_sub_device_manager_id(),
++            .fetch_entries_written = {}};
++        predecessor.fetch_entries_written.reserve(devices.size());
++        for (auto* device : devices) {
++            predecessor.fetch_entries_written.push_back(host_cq(*device, id_).fetch_entries_written());
++        }
++        trace_preload_predecessor_ = std::move(predecessor);
++    }
+ }
+ 
+ void FDMeshCommandQueue::record_begin(const MeshTraceId& trace_id, const std::shared_ptr<MeshTraceDescriptor>& ctx) {
+     auto lock = lock_api_function_();
++    this->invalidate_trace_preload_predecessor();
+     trace_id_ = trace_id;
+     trace_ctx_ = ctx;
+     cq_shared_state_->num_cqs_capturing_trace.fetch_add(1, std::memory_order_relaxed);
+@@ -1843,6 +1899,7 @@ void FDMeshCommandQueue::record_begin(const MeshTraceId& trace_id, const std::sh
+ void FDMeshCommandQueue::record_end() {
+     MetalContext& metal_ctx = mesh_device_->impl().metal_context();
+     const auto& hal = mesh_device_->impl().metal_env().get_hal();
++    trace_ctx_->first_program_prologue.reset();
+ 
+     // At the beginning of the trace, expected_num_workers_completed is 0 on all devices on for each sub-device in the
+     // trace. launch_msg_rd_ptr will also be 0 for all core-types used on each subdevice in the trace. At the end of the
+@@ -1875,6 +1932,27 @@ void FDMeshCommandQueue::record_end() {
+     size_t max_trace_size = 0;
+     std::set<SubDeviceId> sub_device_ids;
+     std::optional<std::unordered_map<SubDeviceId, TraceWorkerDescriptor>> overall_trace_worker_descriptors;
++
++    // TT_METAL_TRACE_PRELOAD_FIRST (non-zero: on; bit 1: steer the ring allocation, bit 2: never write the binary
++    // early, bit 3: reserve the first program's non-binary ring region, bit 4: never take the early path, for testing
++    // the fallback): take the first program's kernel-config commands out of the trace stream (see submit_replay_buffer).
++    // Every condition below that does not hold leaves the trace exactly as without the option.
++    const uint32_t preload_option = mesh_device_->impl().metal_env().get_rtoptions().get_trace_preload_first();
++    std::string preload_reason;
++    if (preload_option != 0) {
++        const auto& rtoptions = mesh_device_->impl().metal_env().get_rtoptions();
++        const auto& dispatch_query = metal_ctx.get_dispatch_query_manager();
++        if (device_ranges.size() != 1) {
++            preload_reason = "more than one device range";
++        } else if (mesh_device_->num_hw_cqs() != 1) {
++            preload_reason = "more than one hardware command queue";
++        } else if (!dispatch_query.dispatch_s_enabled() || dispatch_query.distributed_dispatcher()) {
++            preload_reason = "needs dispatch_s on the dispatch_d core";
++        } else if (rtoptions.get_watcher_enabled() || rtoptions.get_profiler_enabled() ||
++                   tt::IsProgramRealtimeProfilerActive(mesh_device_->impl().get_context_id())) {
++            preload_reason = "watcher or profiler enabled";
++        }
++    }
+     for (const auto& range : device_ranges) {
+         // NOTE: TraceNode objects may be shared across device ranges (when a program's device range
+         // spans multiple partition ranges). Each iteration of this loop mutates
+@@ -1934,8 +2012,92 @@ void FDMeshCommandQueue::record_end() {
+             }
+             ringbuffer_configs.push_back({start, size});
+         }
++        // Conditions on the trace itself (single sub-device, every program a multicast-go Tensix program counted in
++        // the worker completions, no dummy go signals in front, no per-device runtime args, no CrossNodeDFB config
++        // writes outside the ring in the first program).
++        if (preload_option != 0 && preload_reason.empty()) {
++            if (trace_nodes.size() < 2) {
++                preload_reason = "fewer than two programs";
++            }
++            for (uint32_t sd = 0; preload_reason.empty() && sd < mesh_device_->num_sub_devices(); sd++) {
++                if (unused_nodes[sd].unused_nodes_multicast != 0) {
++                    preload_reason = "dummy go signals for unused devices";
++                }
++            }
++            for (size_t i = 0; preload_reason.empty() && i < trace_nodes.size(); i++) {
++                if (trace_nodes[i]->sub_device_id != trace_nodes[0]->sub_device_id) {
++                    preload_reason = "more than one sub-device";
++                } else if (!mesh_trace_nodes[i]->multicast_go_signals || trace_nodes[i]->num_workers == 0) {
++                    preload_reason = "a program without multicast go signal";
++                } else if (node_per_device_runtime_args[i].second != nullptr) {
++                    preload_reason = "per-device runtime args";
++                }
++            }
++            if (preload_reason.empty() && !trace_nodes[0]->program->get_per_core_cross_node_dfbs().empty()) {
++                preload_reason = "first program uses CrossNodeDFB";
++            }
++        }
++        const bool preload_candidate = preload_option != 0 && preload_reason.empty();
++
+         SimpleTraceAllocator allocator{ringbuffer_configs};
+-        allocator.allocate_trace_programs(hal, trace_nodes);
++        allocator.allocate_trace_programs(
++            hal,
++            trace_nodes,
++            /*analyse_first_program=*/preload_candidate,
++            /*steering=*/!preload_candidate                ? SimpleTraceAllocator::FirstProgramSteering::None
++            : (preload_option & 8) != 0 ? SimpleTraceAllocator::FirstProgramSteering::Reserve
++            : (preload_option & 2) != 0 ? SimpleTraceAllocator::FirstProgramSteering::Soft
++                                        : SimpleTraceAllocator::FirstProgramSteering::None);
++
++        // Choose how the first program's config is split off (see SimpleTraceAllocator::FirstProgramPreload):
++        //   resident: its binary is still in the ring after a replay; early = non-binary config (+ the prefetcher
++        //             cache load of the binary, so the prefetcher cache evolves as without the option);
++        //   full:     early = non-binary config + binary;
++        //   nonbinary: early = non-binary config; the binary stays in the trace, after the barrier.
++        // The full prologue (used after the barrier) always holds what the trace no longer holds.
++        enum class PreloadMode { None, Resident, Full, NonBinary };
++        PreloadMode preload_mode = PreloadMode::None;
++        std::optional<uint32_t> preload_wait_pos;
++        if (preload_candidate) {
++            const auto& fp = allocator.first_program_preload();
++            const auto& md0 = trace_nodes[0]->dispatch_metadata;
++            if (!fp.analysed) {
++                preload_reason = "first program not on Tensix config ring only, or several sub-devices";
++            } else if (!md0.send_binary || !md0.stall_first || md0.sync_count != 0 || md0.stall_before_program) {
++                preload_reason = "unexpected first-program dispatch metadata";
++            } else if (fp.binary_resident && fp.nonbinary_wait_pos.has_value()) {
++                preload_mode = PreloadMode::Resident;
++                preload_wait_pos = fp.nonbinary_wait_pos;
++            } else if ((preload_option & 4) == 0 && fp.full_wait_pos.has_value()) {
++                preload_mode = PreloadMode::Full;
++                preload_wait_pos = fp.full_wait_pos;
++            } else if (fp.nonbinary_wait_pos.has_value()) {
++                preload_mode = PreloadMode::NonBinary;
++                preload_wait_pos = fp.nonbinary_wait_pos;
++            } else {
++                preload_reason = "the last program overlaps the first program's non-binary region";
++            }
++            log_info(
++                tt::LogMetal,
++                "TT_METAL_TRACE_PRELOAD_FIRST: trace of {} programs: first program non-binary [{}, +{}), binary "
++                "[{}, +{}), binary resident {}, wait position non-binary {} full {}, last in-trace stall {}: {}",
++                trace_nodes.size(),
++                fp.nonbinary_addr,
++                fp.nonbinary_size,
++                fp.binary_addr,
++                fp.binary_size,
++                fp.binary_resident,
++                fp.nonbinary_wait_pos.has_value() ? std::to_string(*fp.nonbinary_wait_pos) : "-",
++                fp.full_wait_pos.has_value() ? std::to_string(*fp.full_wait_pos) : "-",
++                fp.last_stall_pos.has_value() ? std::to_string(*fp.last_stall_pos) : "-",
++                preload_mode == PreloadMode::Resident    ? "resident"
++                : preload_mode == PreloadMode::Full      ? "full"
++                : preload_mode == PreloadMode::NonBinary ? "non-binary"
++                                                         : preload_reason);
++        }
++        if (preload_option != 0 && preload_mode == PreloadMode::None && !preload_candidate) {
++            log_info(tt::LogMetal, "TT_METAL_TRACE_PRELOAD_FIRST: trace not split: {}", preload_reason);
++        }
+ 
+         // Each device range produces an independent trace byte stream, so reset the prefetcher
+         // cache manager to give each range a clean slate.
+@@ -2046,7 +2208,82 @@ void FDMeshCommandQueue::record_end() {
+ 
+             // Issue dispatch commands for this program
+             const auto& [program_range, per_device_runtime_args] = node_per_device_runtime_args[node_idx];
+-            if (per_device_runtime_args == nullptr) {
++            bool split_first_program = false;
++            if (node_idx == 0 && preload_mode != PreloadMode::None) {
++                // TT_METAL_TRACE_PRELOAD_FIRST: the config part goes to the host-side prologue, the launch part into
++                // the trace. Any chunk too large for one fetch-queue entry: no split.
++                const uint32_t max_entry_sizeB = metal_ctx.dispatch_mem_map().max_prefetch_command_size();
++                bool chunks_fit = true;
++                auto pack = [&](bool binary_setup,
++                                bool binary_writes,
++                                std::vector<uint32_t>& words,
++                                std::vector<uint32_t>& entry_sizes) {
++                    program_dispatch::for_each_program_config_chunk(
++                        cached_program_command_sequence,
++                        binary_setup,
++                        binary_writes,
++                        [&](const void* data, uint32_t size_bytes) {
++                            if (size_bytes > max_entry_sizeB || size_bytes % sizeof(uint32_t) != 0) {
++                                chunks_fit = false;
++                                return;
++                            }
++                            if (entry_sizes.empty() || entry_sizes.back() + size_bytes > max_entry_sizeB) {
++                                entry_sizes.push_back(0);
++                            }
++                            entry_sizes.back() += size_bytes;
++                            const auto* src = static_cast<const uint32_t*>(data);
++                            words.insert(words.end(), src, src + size_bytes / sizeof(uint32_t));
++                        });
++                };
++                MeshTraceDescriptor::FirstProgramPrologue prologue;
++                const bool binary_in_launch = preload_mode == PreloadMode::NonBinary;
++                pack(!binary_in_launch, !binary_in_launch, prologue.full, prologue.full_entry_sizes);
++                if (preload_mode == PreloadMode::Resident) {
++                    pack(true, false, prologue.early, prologue.early_entry_sizes);
++                } else {
++                    prologue.early = prologue.full;
++                    prologue.early_entry_sizes = prologue.full_entry_sizes;
++                }
++                const auto& fp = allocator.first_program_preload();
++                if (!(fp.last_stall_pos.has_value() && *fp.last_stall_pos >= *preload_wait_pos)) {
++                    prologue.early_wait_count =
++                        fp.finished_sync_count[*preload_wait_pos] + starting_workers_completed[*sub_device_id];
++                }
++                if (chunks_fit) {
++                    std::vector<std::pair<const void*, uint32_t>> launch_chunks;
++                    uint32_t launch_sizeB = 0;
++                    program_dispatch::for_each_program_launch_chunk(
++                        cached_program_command_sequence,
++                        node.dispatch_metadata.stall_first,
++                        binary_in_launch,
++                        [&](const void* data, uint32_t size_bytes) {
++                            launch_chunks.emplace_back(data, size_bytes);
++                            launch_sizeB += size_bytes;
++                        });
++                    trace_buffer.issue_queue_reserve(launch_sizeB);
++                    uint32_t write_ptr = trace_buffer.issue_queue_write_ptr();
++                    for (const auto& [data, size_bytes] : launch_chunks) {
++                        trace_buffer.cq_write(data, size_bytes, write_ptr);
++                        write_ptr += size_bytes;
++                    }
++                    trace_buffer.publish(launch_sizeB);
++                    log_info(
++                        tt::LogMetal,
++                        "TT_METAL_TRACE_PRELOAD_FIRST: first program split off: prologue {} B in {} entries (early {} "
++                        "B), early wait count {}",
++                        prologue.full.size() * sizeof(uint32_t),
++                        prologue.full_entry_sizes.size(),
++                        prologue.early.size() * sizeof(uint32_t),
++                        prologue.early_wait_count.has_value() ? std::to_string(*prologue.early_wait_count) : "none");
++                    trace_ctx_->first_program_prologue = std::move(prologue);
++                    split_first_program = true;
++                } else {
++                    log_info(tt::LogMetal, "TT_METAL_TRACE_PRELOAD_FIRST: trace not split: a command chunk too large");
++                }
++            }
++            if (split_first_program) {
++                // Written above.
++            } else if (per_device_runtime_args == nullptr) {
+                 program_dispatch::write_program_command_sequence(
+                     cached_program_command_sequence,
+                     trace_buffer,
+@@ -2148,7 +2385,12 @@ std::pair<bool, size_t> FDMeshCommandQueue::query_prefetcher_cache(uint64_t work
+     return std::make_pair(result.value().is_cached, result.value().offset * this->prefetcher_dram_aligned_block_size_);
+ }
+ 
+-void FDMeshCommandQueue::reset_prefetcher_cache_manager() { prefetcher_cache_manager_->reset(); }
++void FDMeshCommandQueue::reset_prefetcher_cache_manager() {
++    prefetcher_cache_manager_->reset();
++    // Conservative: whoever resets the host's view of the prefetcher cache may have changed device state.
++    // (submit_replay_buffer records its own trace after its reset.)
++    this->invalidate_trace_preload_predecessor();
++}
+ 
+ void FDMeshCommandQueue::invalidate_prefetcher_cache_after_pinned_write() { this->reset_prefetcher_cache_manager(); }
+ 
+@@ -2163,6 +2405,7 @@ void FDMeshCommandQueue::wait_for_completion(bool reset_launch_msg_state) {
+     if (in_use_) {
+         size_t num_sub_devices = mesh_device_->num_sub_devices();
+         TT_FATAL(!any_cq_capturing_trace(), "Cannot reset worker state during trace capture");
++        this->invalidate_trace_preload_predecessor();
+         cq_shared_state_->sub_device_cq_owner.clear();
+         cq_shared_state_->sub_device_cq_owner.resize(num_sub_devices);
+         for (auto* device : mesh_device_->impl().get_devices()) {
+diff --git a/tt_metal/distributed/fd_mesh_command_queue.hpp b/tt_metal/distributed/fd_mesh_command_queue.hpp
+index 144bdf19..078579f5 100644
+--- a/tt_metal/distributed/fd_mesh_command_queue.hpp
++++ b/tt_metal/distributed/fd_mesh_command_queue.hpp
+@@ -7,7 +7,10 @@
+ #include "mesh_command_queue_base.hpp"
+ 
+ #include <functional>
++#include <memory>
++#include <optional>
+ #include <unordered_map>
++#include <vector>
+ 
+ #include "tt_metal/common/multi_producer_single_consumer_queue.hpp"
+ #include "dispatch/cq_shared_state.hpp"
+@@ -56,10 +59,17 @@ private:
+     CoreCoord virtual_program_dispatch_core() const;
+     CoreType dispatch_core_type() const;
+ 
++    // trace_desc: the replayed trace (for its first-program prologue, TT_METAL_TRACE_PRELOAD_FIRST); null for a
++    // command list.
+     void submit_replay_buffer(
+         const std::unordered_map<SubDeviceId, TraceWorkerDescriptor>& worker_descriptors,
+         const std::vector<SubDeviceId>& sub_device_ids,
+-        const MeshBuffer& buffer);
++        const MeshBuffer& buffer,
++        const std::shared_ptr<MeshTraceDescriptor>& trace_desc = nullptr);
++
++    // TT_METAL_TRACE_PRELOAD_FIRST: forget the last replayed trace, so that the next replay writes its first
++    // program's config after the replay barrier.
++    void invalidate_trace_preload_predecessor() { trace_preload_predecessor_.reset(); }
+ 
+     void increment_num_entries_in_completion_queue();
+     MeshEvent enqueue_record_event_helper(
+@@ -186,6 +196,16 @@ private:
+     // The backup prefetcher cache manager is used to stash away the prefetcher cache state during trace recording.
+     std::unique_ptr<RingbufferCacheManager> dummy_prefetcher_cache_manager_;
+ 
++    // TT_METAL_TRACE_PRELOAD_FIRST: the last thing sent on this CQ was a replay of this trace, issued while this
++    // sub-device manager was active, and the fetch queue of each device (get_devices() order) stood at these counts
++    // right after it. Any other work in between changes a count and makes the next replay take the normal path.
++    struct TracePreloadPredecessor {
++        std::weak_ptr<MeshTraceDescriptor> trace_desc;
++        SubDeviceManagerId sub_device_manager_id;
++        std::vector<uint64_t> fetch_entries_written;
++    };
++    std::optional<TracePreloadPredecessor> trace_preload_predecessor_;
++
+     // Used to define when the exception should be handled.
+     // The goal is to not throw exceptions in loop and do it just once
+     // Once this is set to true, whoever gets to the point to handle the exception,
+diff --git a/tt_metal/distributed/mesh_trace.hpp b/tt_metal/distributed/mesh_trace.hpp
+index 39327fa9..d8f9e2ca 100644
+--- a/tt_metal/distributed/mesh_trace.hpp
++++ b/tt_metal/distributed/mesh_trace.hpp
+@@ -6,6 +6,10 @@
+ 
+ #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+ #include <tt-metalium/vocabulary/mesh_trace_id.hpp>
++#include <cstdint>
++#include <optional>
++#include <vector>
++
+ #include "trace/trace_buffer.hpp"
+ 
+ namespace tt::tt_metal::distributed {
+@@ -43,6 +47,24 @@ public:
+     // Trace data per logical Device in a Mesh.
+     std::vector<MeshTraceData> ordered_trace_data;
+     uint32_t total_trace_size = 0;
++
++    // TT_METAL_TRACE_PRELOAD_FIRST: the first program's kernel-config commands, taken out of the trace stream. The
++    // host issues them on every replay of this trace (they are identical for every device of the single device range
++    // the trace has): after the replay barrier in general, or before it, while the previous replay's last programs
++    // still run, when the previous work on the command queue was a replay of this same trace.
++    struct FirstProgramPrologue {
++        // Fetch-queue entries (each at most the prefetcher's maximum command size), back to back, and their sizes.
++        // `full` writes everything (the binary included); `early` is what is written before the barrier (without
++        // the binary writes when the binary is still resident from the previous replay).
++        std::vector<uint32_t> full;
++        std::vector<uint32_t> full_entry_sizes;
++        std::vector<uint32_t> early;
++        std::vector<uint32_t> early_entry_sizes;
++        // The worker-completion count of the previous replay to wait for before the early commands (relative to the
++        // start of the trace), if the trace's own stalls do not already guarantee it.
++        std::optional<uint32_t> early_wait_count;
++    };
++    std::optional<FirstProgramPrologue> first_program_prologue;
+ };
+ 
+ // Ties a MeshTraceDescriptor (host side state) to a MeshBuffer (device side state)
+diff --git a/tt_metal/impl/dispatch/host_cq.cpp b/tt_metal/impl/dispatch/host_cq.cpp
+index cb4ed2f4..d2ace239 100644
+--- a/tt_metal/impl/dispatch/host_cq.cpp
++++ b/tt_metal/impl/dispatch/host_cq.cpp
+@@ -88,6 +88,8 @@ void HostCq::reset() {
+     cq_interface_.issue_fifo_wr_toggle = false;
+     cq_interface_.completion_fifo_rd_ptr = cq_interface_.issue_fifo_limit;
+     cq_interface_.completion_fifo_rd_toggle = false;
++    // A reset is never "nothing happened" for the back-to-back replay check.
++    fetch_entries_written_++;
+ }
+ 
+ void HostCq::set_last_completed_event(uint32_t event_id) {
+diff --git a/tt_metal/impl/dispatch/host_cq.hpp b/tt_metal/impl/dispatch/host_cq.hpp
+index 308bd856..44bd9e1e 100644
+--- a/tt_metal/impl/dispatch/host_cq.hpp
++++ b/tt_metal/impl/dispatch/host_cq.hpp
+@@ -41,8 +41,13 @@ public:
+ 
+     void fetch_queue_write(uint32_t command_size_B, bool stall_prefetcher) override {
+         backing_.fetch_queue_write(command_size_B, cq_id_, stall_prefetcher);
++        fetch_entries_written_++;
+     }
+ 
++    // Number of fetch queue entries published so far. Two equal readings mean nothing was sent to the device on this
++    // CQ in between (used to recognise back-to-back trace replays).
++    uint64_t fetch_entries_written() const { return fetch_entries_written_; }
++
+     void wrap_issue_queue_wr_ptr();
+ 
+     uint32_t issue_queue_size() const { return cq_interface_.issue_fifo_size << 4; }
+@@ -93,6 +98,7 @@ private:
+     SystemMemoryCQInterface cq_interface_;
+     std::atomic<uint32_t> last_issued_event_{0};
+     std::atomic<uint32_t> last_completed_event_{0};
++    uint64_t fetch_entries_written_ = 0;
+ };
+ 
+ // The device's CQ cq_id. The device must be a single device, not a MeshDevice.
+diff --git a/tt_metal/impl/dispatch/simple_trace_allocator.cpp b/tt_metal/impl/dispatch/simple_trace_allocator.cpp
+index d0266297..d2aa0c76 100644
+--- a/tt_metal/impl/dispatch/simple_trace_allocator.cpp
++++ b/tt_metal/impl/dispatch/simple_trace_allocator.cpp
+@@ -28,6 +28,7 @@ std::pair<std::optional<uint32_t>, std::optional<uint32_t>> SimpleTraceAllocator
+ 
+     // Set of regions that have no future uses, so they can be evicted to avoid cluttering up regions_.
+     std::set<uint32_t> marked_for_deletion;
++    bool skipped_reserved = false;
+ 
+     // Once we've filled up the entire launch message buffer, we'll sync on that rather than on any older regions.
+     constexpr uint32_t max_stall_history_size = dev_msgs::launch_msg_buffer_num_entries;
+@@ -51,6 +52,17 @@ std::pair<std::optional<uint32_t>, std::optional<uint32_t>> SimpleTraceAllocator
+                     now_in_use = true;
+                     break;
+                 }
++                if (region.second.reserved) {
++                    // TT_METAL_TRACE_PRELOAD_FIRST reservation: not a candidate.
++                    skipped_reserved = true;
++                    now_in_use = true;
++                    break;
++                }
++                if (region.second.pinned) {
++                    // TT_METAL_TRACE_PRELOAD_FIRST steering: above any eviction cost, below any stall.
++                    constexpr float pinned_region_cost = 10000000;
++                    cost += pinned_region_cost;
++                }
+                 auto& next_use_idx = extra_data_[region.second.trace_idx].next_use_idx[region.second.data_type];
+                 if (next_use_idx.has_value()) {
+                     if (*next_use_idx == trace_idx) {
+@@ -65,7 +77,7 @@ std::pair<std::optional<uint32_t>, std::optional<uint32_t>> SimpleTraceAllocator
+                         // in simulation.
+                         cost += region.second.size * 1.0f / (*next_use_idx - trace_idx);
+                     }
+-                } else if (trace_idx - region.second.trace_idx > max_stall_history_size) {
++                } else if (!region.second.pinned && trace_idx - region.second.trace_idx > max_stall_history_size) {
+                     // Region has no future uses and is too old to worry about stalls.
+                     marked_for_deletion.insert(region.first);
+                 }
+@@ -167,6 +179,14 @@ std::pair<std::optional<uint32_t>, std::optional<uint32_t>> SimpleTraceAllocator
+     }
+ 
+     if (!best_addr.has_value()) {
++        if (skipped_reserved) {
++            // No placement outside the reservations: drop them (the first-program analysis sees the overlap) and
++            // place as without them.
++            for (auto& region : regions_) {
++                region.second.reserved = false;
++            }
++            return allocate_region(size, trace_idx, data_type, program_id, top_down);
++        }
+         return {std::nullopt, best_addr};
+     }
+ 
+@@ -184,7 +204,9 @@ std::pair<std::optional<uint32_t>, std::optional<uint32_t>> SimpleTraceAllocator
+     return {best_region_sync_idx, best_addr};
+ }
+ 
+-void SimpleTraceAllocator::allocate_trace_programs(const Hal& hal, std::vector<TraceNode*>& trace_nodes) {
++void SimpleTraceAllocator::allocate_trace_programs(
++    const Hal& hal, std::vector<TraceNode*>& trace_nodes, bool analyse_first_program, FirstProgramSteering steering) {
++    first_program_preload_ = FirstProgramPreload{};
+     std::map<uint64_t, uint32_t> program_ids_use_map;
+     extra_data_.resize(trace_nodes.size());
+ 
+@@ -199,16 +221,27 @@ void SimpleTraceAllocator::allocate_trace_programs(const Hal& hal, std::vector<T
+         program_ids_use_map[node.program->get_id()] = static_cast<uint32_t>(i);
+         sub_device_ids.insert(node.sub_device_id);
+     }
++    // The first-program analysis assumes the trace's programs run one after another on one sub-device.
++    const bool single_sub_device = sub_device_ids.size() == 1;
+     for (const auto& sub_device_id : sub_device_ids) {
+         for (auto& allocator : region_allocators_) {
+             allocator.reset_allocator();
+         }
+-        allocate_trace_programs_on_subdevice(hal, trace_nodes, sub_device_id);
++        allocate_trace_programs_on_subdevice(
++            hal,
++            trace_nodes,
++            sub_device_id,
++            analyse_first_program && single_sub_device,
++            single_sub_device ? steering : FirstProgramSteering::None);
+     }
+ }
+ 
+ void SimpleTraceAllocator::allocate_trace_programs_on_subdevice(
+-    const Hal& hal, std::vector<TraceNode*>& trace_nodes, SubDeviceId sub_device_id) {
++    const Hal& hal,
++    std::vector<TraceNode*>& trace_nodes,
++    SubDeviceId sub_device_id,
++    bool analyse_first_program,
++    FirstProgramSteering steering) {
+     uint32_t expected_workers_completed = 0;
+     uint32_t programmable_core_count = hal.get_programmable_core_type_count();
+     // For core types where the binary goes to a fixed L1 address (not stored in the config buffer),
+@@ -222,6 +255,12 @@ void SimpleTraceAllocator::allocate_trace_programs_on_subdevice(
+     std::optional<uint32_t> last_stall_idx;
+     std::deque<size_t> subdevice_launch_window;
+ 
++    // TT_METAL_TRACE_PRELOAD_FIRST: the ring regions each program writes.
++    std::vector<ProgramRegions> program_regions;
++    if (analyse_first_program) {
++        program_regions.resize(trace_nodes.size());
++    }
++
+     for (size_t i = 0; i < trace_nodes.size(); i++) {
+         auto& node = *trace_nodes[i];
+         if (node.sub_device_id != sub_device_id) {
+@@ -238,6 +277,11 @@ void SimpleTraceAllocator::allocate_trace_programs_on_subdevice(
+         node.dispatch_metadata.nonbinary_kernel_config_addrs.resize(programmable_core_count);
+ 
+         bool all_binaries_cached = true;
++        if (analyse_first_program) {
++            program_regions[i].program_id = node.program->get_id();
++            program_regions[i].nonbinary.assign(programmable_core_count, {0, 0});
++            program_regions[i].binary.assign(programmable_core_count, {0, 0});
++        }
+ 
+         for (uint32_t index = 0; index < programmable_core_count; index++) {
+             auto core_type = hal.get_programmable_core_type(index);
+@@ -325,6 +369,25 @@ void SimpleTraceAllocator::allocate_trace_programs_on_subdevice(
+                 .addr = *rta_addr + ringbuffer_starts_[index]};
+             node.dispatch_metadata.binary_kernel_config_addrs[index] = {
+                 .addr = binary_addr + ringbuffer_starts_[index]};
++
++            if (analyse_first_program) {
++                auto& regions = program_regions[i];
++                regions.nonbinary[index] = {*rta_addr, non_binary_size};
++                if (has_separate_binary_offset && binary_in_config && binary_size > 0) {
++                    regions.binary[index] = {binary_addr, binary_size};
++                }
++                const bool has_kernels = !node.program->get_kernel_groups(index).empty();
++                if (core_type != HalProgrammableCoreType::TENSIX && (non_binary_size > 0 || has_kernels)) {
++                    regions.outside_tensix_ring = true;
++                }
++                if (core_type == HalProgrammableCoreType::TENSIX && has_kernels && !binary_in_config) {
++                    regions.outside_tensix_ring = true;
++                }
++            }
++            if (steering != FirstProgramSteering::None && !first_program_dispatched &&
++                core_type == HalProgrammableCoreType::TENSIX && non_binary_size > 0) {
++                allocator.pin_region(*rta_addr, /*reserve=*/steering == FirstProgramSteering::Reserve);
++            }
+         }
+ 
+         // Mirror the non-trace CrossNode ordering (see FDMeshCommandQueue::enqueue_program):
+@@ -383,6 +446,87 @@ void SimpleTraceAllocator::allocate_trace_programs_on_subdevice(
+             subdevice_launch_window.pop_front();
+         }
+     }
++
++    if (analyse_first_program) {
++        analyse_first_program_preload(hal, trace_nodes, program_regions, last_stall_idx);
++    }
++}
++
++void SimpleTraceAllocator::analyse_first_program_preload(
++    const Hal& hal,
++    const std::vector<TraceNode*>& trace_nodes,
++    const std::vector<ProgramRegions>& program_regions,
++    std::optional<uint32_t> last_stall_idx) {
++    // Called only for a single-sub-device trace, so trace node index == position in the sub-device's launch order.
++    FirstProgramPreload result;
++    const uint32_t n = static_cast<uint32_t>(trace_nodes.size());
++    if (n == 0 || program_regions.size() != n) {
++        first_program_preload_ = result;
++        return;
++    }
++    const ProgramRegions& first = program_regions[0];
++    if (first.outside_tensix_ring) {
++        first_program_preload_ = result;
++        return;
++    }
++    const uint32_t tensix_index = hal.get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
++    const uint32_t num_indices = static_cast<uint32_t>(first.nonbinary.size());
++    auto overlaps = [](const std::pair<uint32_t, uint32_t>& a, const std::pair<uint32_t, uint32_t>& b) {
++        return a.second > 0 && b.second > 0 && intersects(a.first, a.second, b.first, b.second);
++    };
++
++    // A program at position j >= 1 conflicts with an early write of the first program's non-binary region if any of
++    // its regions overlap it; likewise for the binary region. Position 0 (the first program of the previous replay)
++    // always overlaps itself, so every wait position is >= 0.
++    uint32_t nonbinary_wait = 0;
++    uint32_t binary_wait = 0;
++    bool binary_resident = true;
++    for (uint32_t j = 1; j < n; j++) {
++        const ProgramRegions& other = program_regions[j];
++        for (uint32_t index = 0; index < num_indices; index++) {
++            const auto& nb0 = first.nonbinary[index];
++            const auto& bin0 = first.binary[index];
++            const auto& nb = other.nonbinary[index];
++            const auto& bin = other.binary[index];
++            if (overlaps(nb0, nb) || overlaps(nb0, bin)) {
++                nonbinary_wait = j;
++            }
++            if (overlaps(bin0, nb)) {
++                binary_wait = j;
++                binary_resident = false;
++            }
++            if (overlaps(bin0, bin)) {
++                binary_wait = j;
++                // The same program's binary at the same place holds the same bytes.
++                if (other.program_id != first.program_id || bin.first != bin0.first || bin.second != bin0.second) {
++                    binary_resident = false;
++                }
++            }
++        }
++    }
++
++    result.analysed = true;
++    result.num_programs = n;
++    result.binary_resident = binary_resident && first.binary[tensix_index].second > 0;
++    // The program at position n - 1 is the one still running when the next replay is issued: waiting for it is the
++    // replay barrier itself, so a wait position of n - 1 means "not possible".
++    if (nonbinary_wait < n - 1) {
++        result.nonbinary_wait_pos = nonbinary_wait;
++    }
++    const uint32_t full_wait = std::max(nonbinary_wait, binary_wait);
++    if (full_wait < n - 1) {
++        result.full_wait_pos = full_wait;
++    }
++    result.last_stall_pos = last_stall_idx;
++    result.finished_sync_count.reserve(n);
++    for (uint32_t j = 0; j < n; j++) {
++        result.finished_sync_count.push_back(extra_data_[j].finished_sync_count);
++    }
++    result.nonbinary_addr = first.nonbinary[tensix_index].first;
++    result.nonbinary_size = first.nonbinary[tensix_index].second;
++    result.binary_addr = first.binary[tensix_index].first;
++    result.binary_size = first.binary[tensix_index].second;
++    first_program_preload_ = std::move(result);
+ }
+ 
+ }  // namespace tt::tt_metal
+diff --git a/tt_metal/impl/dispatch/simple_trace_allocator.hpp b/tt_metal/impl/dispatch/simple_trace_allocator.hpp
+index bb2d19dc..45e0051c 100644
+--- a/tt_metal/impl/dispatch/simple_trace_allocator.hpp
++++ b/tt_metal/impl/dispatch/simple_trace_allocator.hpp
+@@ -9,6 +9,7 @@
+ #include <cstdint>
+ #include <map>
+ #include <optional>
++#include <utility>
+ #include <vector>
+ 
+ #include "trace/trace_node.hpp"
+@@ -37,7 +38,43 @@ public:
+         }
+     }
+ 
+-    void allocate_trace_programs(const Hal& hal, std::vector<TraceNode*>& trace_nodes);
++    // Kernel-config ring state at the end of a trace, as seen by the first program of the next replay of the same
++    // trace (TT_METAL_TRACE_PRELOAD_FIRST). Positions are trace node indices. A "wait position" w means: the first
++    // program's config may be written early once the programs at positions 0..w of the previous replay have completed;
++    // the regions of every later program are disjoint from what is written. nullopt: not possible.
++    struct FirstProgramPreload {
++        // False if the analysis was not done (more than one sub-device, or the first program uses a core type other
++        // than Tensix or a binary outside the config ring); then every other field is meaningless.
++        bool analysed = false;
++        uint32_t num_programs = 0;
++        // The first program's binary region is written by no later program of the trace except by the same program
++        // at the same address (same bytes): it still holds the binary when the trace ends.
++        bool binary_resident = false;
++        // Writing the non-binary region only / the non-binary and the binary region.
++        std::optional<uint32_t> nonbinary_wait_pos;
++        std::optional<uint32_t> full_wait_pos;
++        // The programs at positions <= last_stall_pos are complete once the dispatcher has processed the whole trace
++        // (the trace's own last stall waited for them).
++        std::optional<uint32_t> last_stall_pos;
++        // Per position: the worker completion count (relative to the start of the trace) when that program is done.
++        std::vector<uint32_t> finished_sync_count;
++        // Tensix ring regions of the first program (offsets into the ring) and their sizes, for logging.
++        uint32_t nonbinary_addr = 0, nonbinary_size = 0, binary_addr = 0, binary_size = 0;
++    };
++
++    // How the first program's Tensix non-binary region is kept out of later allocations (the analysis afterwards
++    // checks what was achieved):
++    //   Soft:    where that does not cost a stall (overlapping it costs more than any eviction, less than any stall);
++    //   Reserve: always, unless no other placement exists (then the reservation is dropped). Costs the region's size
++    //            of ring space for the rest of the trace, so later programs may stall where they did not before.
++    enum class FirstProgramSteering { None, Soft, Reserve };
++    void allocate_trace_programs(
++        const Hal& hal,
++        std::vector<TraceNode*>& trace_nodes,
++        bool analyse_first_program = false,
++        FirstProgramSteering steering = FirstProgramSteering::None);
++
++    const FirstProgramPreload& first_program_preload() const { return first_program_preload_; }
+ 
+ private:
+     struct ExtraData {
+@@ -55,6 +92,12 @@ private:
+         uint32_t data_type;
+         uint32_t size;
+         uint64_t program_id;
++        // TT_METAL_TRACE_PRELOAD_FIRST steering: overlapping this region costs pinned_region_cost and it is not
++        // dropped as stale.
++        bool pinned = false;
++        // TT_METAL_TRACE_PRELOAD_FIRST reservation: no placement may overlap this region while any other placement
++        // exists (if none does, every reservation is dropped and the placement is made as without them).
++        bool reserved = false;
+     };
+     static bool intersects(uint32_t begin_1, uint32_t size_1, uint32_t begin_2, uint32_t size_2) {
+         return (begin_1 < begin_2 + size_2) && (begin_2 < begin_1 + size_1);
+@@ -112,6 +155,14 @@ private:
+             regions_.clear();
+         }
+ 
++        void pin_region(uint32_t region_addr, bool reserve = false) {
++            auto it = regions_.find(region_addr);
++            if (it != regions_.end()) {
++                it->second.pinned = true;
++                it->second.reserved = reserve;
++            }
++        }
++
+     private:
+         uint32_t ringbuffer_size_;
+         std::array<std::map<uint64_t, uint32_t>, ExtraData::kNumTypes> program_ids_memory_map_;
+@@ -119,12 +170,33 @@ private:
+         std::vector<ExtraData>& extra_data_;
+     };
+ 
++    // TT_METAL_TRACE_PRELOAD_FIRST: the ring regions each program writes, per programmable core type index
++    // ({offset, size}; the binary entry only where it is allocated separately from the non-binary one).
++    struct ProgramRegions {
++        uint64_t program_id = 0;
++        std::vector<std::pair<uint32_t, uint32_t>> nonbinary;
++        std::vector<std::pair<uint32_t, uint32_t>> binary;
++        // The program uses a core type other than Tensix, or has a Tensix binary outside the config ring.
++        bool outside_tensix_ring = false;
++    };
++
++    void analyse_first_program_preload(
++        const Hal& hal,
++        const std::vector<TraceNode*>& trace_nodes,
++        const std::vector<ProgramRegions>& program_regions,
++        std::optional<uint32_t> last_stall_idx);
++
+     void allocate_trace_programs_on_subdevice(
+-        const Hal& hal, std::vector<TraceNode*>& trace_nodes, SubDeviceId sub_device_id);
++        const Hal& hal,
++        std::vector<TraceNode*>& trace_nodes,
++        SubDeviceId sub_device_id,
++        bool analyse_first_program = false,
++        FirstProgramSteering steering = FirstProgramSteering::None);
+ 
+     std::vector<ExtraData> extra_data_;
+     std::vector<RegionAllocator> region_allocators_;
+     std::vector<uint32_t> ringbuffer_starts_;
++    FirstProgramPreload first_program_preload_;
+ };
+ 
+ }  // namespace tt::tt_metal
+diff --git a/tt_metal/impl/program/dispatch.cpp b/tt_metal/impl/program/dispatch.cpp
+index 216f20fc..2896ce35 100644
+--- a/tt_metal/impl/program/dispatch.cpp
++++ b/tt_metal/impl/program/dispatch.cpp
+@@ -3210,6 +3210,53 @@ void for_each_program_command_sequence_chunk(
+         program_command_sequence, stall_first, stall_before_program, send_binary, process_chunk);
+ }
+ 
++void for_each_program_config_chunk(
++    const ProgramCommandSequence& sequence,
++    bool binary_setup,
++    bool binary_writes,
++    const std::function<void(const void*, uint32_t)>& process_chunk) {
++    auto process_commands = [&](const auto& commands) {
++        if (commands.size_bytes() != 0) {
++            process_chunk(commands.data(), commands.size_bytes());
++        }
++    };
++    process_commands(sequence.preamble_command_sequence);
++    for (const auto& cmds : sequence.runtime_args_command_sequences) {
++        process_commands(cmds);
++    }
++    process_commands(sequence.program_config_buffer_command_sequence);
++    if (binary_setup && sequence.prefetcher_cache_used) {
++        process_commands(sequence.program_binary_setup_prefetcher_cache_command);
++    }
++    if (binary_writes) {
++        process_commands(sequence.program_binary_command_sequence);
++    }
++    process_commands(sequence.wait_barrier_command_sequence);
++}
++
++void for_each_program_launch_chunk(
++    const ProgramCommandSequence& sequence,
++    bool stall_first,
++    bool send_binary,
++    const std::function<void(const void*, uint32_t)>& process_chunk) {
++    auto process_commands = [&](const auto& commands) {
++        if (commands.size_bytes() != 0) {
++            process_chunk(commands.data(), commands.size_bytes());
++        }
++    };
++    if (stall_first) {
++        process_commands(sequence.stall_command_sequences[sequence.current_stall_seq_idx]);
++    }
++    if (send_binary) {
++        if (sequence.prefetcher_cache_used) {
++            process_commands(sequence.program_binary_setup_prefetcher_cache_command);
++        }
++        process_commands(sequence.program_binary_command_sequence);
++    }
++    process_commands(sequence.launch_msg_command_sequence);
++    process_commands(sequence.go_msg_command_sequence);
++}
++
+ void pack_program_command_sequence(
+     const ProgramCommandSequence& program_command_sequence,
+     bool stall_first,
+diff --git a/tt_metal/impl/program/dispatch.hpp b/tt_metal/impl/program/dispatch.hpp
+index 4176378b..b2b36164 100644
+--- a/tt_metal/impl/program/dispatch.hpp
++++ b/tt_metal/impl/program/dispatch.hpp
+@@ -251,6 +251,24 @@ void for_each_program_command_sequence_chunk(
+     bool send_binary,
+     const std::function<void(const void*, uint32_t)>& process_chunk);
+ 
++// TT_METAL_TRACE_PRELOAD_FIRST: a traced first program's command sequence (send_binary, stall_first, no
++// stall_before_program) split in two parts that, executed in order, have the effect of the whole sequence.
++// Config part: preamble (write offsets), unique runtime args, config buffer (common args, semaphores, CBs), then, if
++// binary_setup, the prefetcher-cache setup of the binary, and, if binary_writes, the binary writes; then a write
++// barrier, so that everything written has landed before any later command runs.
++void for_each_program_config_chunk(
++    const ProgramCommandSequence& sequence,
++    bool binary_setup,
++    bool binary_writes,
++    const std::function<void(const void*, uint32_t)>& process_chunk);
++// Launch part: the stall (if stall_first), the binary (prefetcher-cache setup and writes, if send_binary; these use
++// the write offsets the config part's preamble set), the launch message and the go signal.
++void for_each_program_launch_chunk(
++    const ProgramCommandSequence& sequence,
++    bool stall_first,
++    bool send_binary,
++    const std::function<void(const void*, uint32_t)>& process_chunk);
++
+ void write_program_command_sequence(
+     const ProgramCommandSequence& program_command_sequence,
+     CommandSink& sink,
+diff --git a/tt_metal/impl/trace/dispatch.cpp b/tt_metal/impl/trace/dispatch.cpp
+index 004775c1..e8277e51 100644
+--- a/tt_metal/impl/trace/dispatch.cpp
++++ b/tt_metal/impl/trace/dispatch.cpp
+@@ -23,16 +23,168 @@
+ #include "dispatch/worker_config_buffer.hpp"
+ #include <impl/dispatch/dispatch_query_manager.hpp>
+ #include <impl/dispatch/dispatch_mem_map.hpp>
++#include "tt_metal/impl/dispatch/device_command_calculator.hpp"
+ 
+ namespace tt::tt_metal::trace_dispatch {
+ 
++namespace {
++
++// The same commands as issue_trace_commands writes, in the same order, split over several fetch-queue entries with
++// the first program's kernel-config commands (the prologue) in between:
++//   before_barrier: [notify dispatch_s, replay go, (wait)] [prologue ...] [ack wait, exec_buf]
++//   otherwise:      [notify dispatch_s, replay go, ack wait] [prologue ...] [exec_buf]
++// Only the entry holding exec_buf stalls the prefetcher, as the single entry does without a prologue.
++void issue_trace_commands_with_prologue(
++    distributed::MeshDevice* mesh_device,
++    HostCq& cq,
++    const TraceDispatchMetadata& dispatch_md,
++    const DispatchArray<uint32_t>& expected_num_workers_completed,
++    const DispatchArray<LaunchMessageRingBufferState>& worker_launch_message_buffer_state,
++    const TracePrologue& prologue) {
++    MetalContext& metal_ctx = cq.backing().context();
++    const auto& hal = cq.backing().env().get_hal();
++    const uint32_t pcie_alignment = hal.get_alignment(HalMemType::HOST);
++    const bool dispatch_s_enabled = metal_ctx.get_dispatch_query_manager().dispatch_s_enabled();
++    const bool distributed_dispatcher = metal_ctx.get_dispatch_query_manager().distributed_dispatcher();
++    const auto num_sub_devices = static_cast<uint32_t>(dispatch_md.trace_worker_descriptors.size());
++    TT_FATAL(num_sub_devices == 1, "A trace prologue needs a single-sub-device trace");
++    TT_FATAL(!prologue.wait_count.has_value() || prologue.before_barrier, "A prologue wait is only for early issue");
++
++    // Sizes as in compute_trace_cmd_size.
++    const uint32_t head_sizeB = (dispatch_s_enabled ? pcie_alignment : 0) +
++                                tt::align(sizeof(CQPrefetchCmd) + sizeof(CQDispatchCmd), pcie_alignment);
++    const uint32_t ack_wait_sizeB = pcie_alignment + (distributed_dispatcher ? pcie_alignment : 0);
++    const uint32_t exec_buf_sizeB = pcie_alignment;
++    TT_FATAL(
++        head_sizeB + ack_wait_sizeB + exec_buf_sizeB == dispatch_md.cmd_sequence_sizeB,
++        "Trace replay command size mismatch");
++    uint32_t wait_sizeB = 0;
++    if (prologue.wait_count.has_value()) {
++        DeviceCommandCalculator calculator(metal_ctx);
++        calculator.add_dispatch_wait();
++        wait_sizeB = calculator.write_offset_bytes();
++    }
++
++    DispatcherSelect dispatcher_for_go_signal =
++        dispatch_s_enabled ? DispatcherSelect::DISPATCH_SUBORDINATE : DispatcherSelect::DISPATCH_MASTER;
++    auto write_head = [&](HugepageDeviceCommand& command_sequence) {
++        if (dispatch_s_enabled) {
++            uint16_t index_bitmask = 0;
++            for (const auto& id : dispatch_md.sub_device_ids) {
++                index_bitmask |= 1 << *id;
++            }
++            command_sequence.add_notify_dispatch_s_go_signal_cmd(false, index_bitmask);
++        }
++        for (const auto& [id, desc] : dispatch_md.trace_worker_descriptors) {
++            auto index = *id;
++            command_sequence.add_dispatch_go_signal_mcast(
++                expected_num_workers_completed[index],
++                hal.make_go_msg_u32(
++                    dev_msgs::RUN_MSG_REPLAY_TRACE,
++                    metal_ctx.dispatch_mem_map().get_dispatch_message_update_offset(index)),
++                metal_ctx.dispatch_mem_map().get_dispatch_stream_index(index),
++                desc.num_traced_programs_needing_go_signal_multicast && mesh_device->impl().has_noc_mcast_txns(id)
++                    ? index
++                    : CQ_DISPATCH_CMD_GO_NO_MULTICAST_OFFSET,
++                worker_launch_message_buffer_state[index].get_mcast_wptr(),
++                dispatcher_for_go_signal);
++        }
++    };
++    auto write_ack_wait = [&](HugepageDeviceCommand& command_sequence) {
++        for (const auto& [id, desc] : dispatch_md.trace_worker_descriptors) {
++            auto index = *id;
++            uint32_t expected_num_workers = expected_num_workers_completed[index];
++            if (desc.num_traced_programs_needing_go_signal_multicast) {
++                expected_num_workers += mesh_device->num_worker_cores(HalProgrammableCoreType::TENSIX, id);
++            }
++            if (distributed_dispatcher) {
++                command_sequence.add_dispatch_wait(
++                    CQ_DISPATCH_CMD_WAIT_FLAG_WAIT_STREAM | CQ_DISPATCH_CMD_WAIT_FLAG_CLEAR_STREAM,
++                    0,
++                    metal_ctx.dispatch_mem_map().get_dispatch_stream_index(index),
++                    expected_num_workers,
++                    1);
++            }
++            command_sequence.add_dispatch_wait(
++                CQ_DISPATCH_CMD_WAIT_FLAG_WAIT_STREAM | CQ_DISPATCH_CMD_WAIT_FLAG_CLEAR_STREAM,
++                0,
++                metal_ctx.dispatch_mem_map().get_dispatch_stream_index(index),
++                expected_num_workers);
++        }
++    };
++    auto write_exec_buf = [&](HugepageDeviceCommand& command_sequence) {
++        TT_ASSERT(
++            (dispatch_md.trace_buffer_page_size & (dispatch_md.trace_buffer_page_size - 1)) == 0,
++            "Page size must be a power of 2");
++        command_sequence.add_prefetch_exec_buf(
++            dispatch_md.trace_buffer_address,
++            __builtin_ctz(dispatch_md.trace_buffer_page_size),
++            dispatch_md.trace_buffer_num_pages);
++    };
++    auto write_prologue = [&]() {
++        const uint8_t* src = reinterpret_cast<const uint8_t*>(prologue.commands->data());
++        for (const uint32_t entry_sizeB : *prologue.entry_sizes) {
++            cq.issue_queue_reserve(entry_sizeB);
++            cq.cq_write(src, entry_sizeB, cq.issue_queue_write_ptr());
++            cq.publish(entry_sizeB);
++            src += entry_sizeB;
++        }
++        TT_FATAL(
++            src == reinterpret_cast<const uint8_t*>(prologue.commands->data() + prologue.commands->size()),
++            "Trace prologue size mismatch");
++    };
++
++    if (prologue.before_barrier) {
++        const uint32_t first_sizeB = head_sizeB + wait_sizeB;
++        HugepageDeviceCommand first(metal_ctx, cq.issue_queue_reserve(first_sizeB), first_sizeB);
++        write_head(first);
++        if (prologue.wait_count.has_value()) {
++            // Only the stream counter: the dispatcher's own writes need no barrier here.
++            first.add_dispatch_wait(
++                CQ_DISPATCH_CMD_WAIT_FLAG_WAIT_STREAM,
++                0,
++                metal_ctx.dispatch_mem_map().get_dispatch_stream_index(*dispatch_md.sub_device_ids.front()),
++                *prologue.wait_count);
++        }
++        TT_FATAL(first.write_offset_bytes() == first_sizeB, "Trace replay command size mismatch");
++        cq.publish(first_sizeB);
++        write_prologue();
++        const uint32_t last_sizeB = ack_wait_sizeB + exec_buf_sizeB;
++        HugepageDeviceCommand last(metal_ctx, cq.issue_queue_reserve(last_sizeB), last_sizeB);
++        write_ack_wait(last);
++        write_exec_buf(last);
++        TT_FATAL(last.write_offset_bytes() == last_sizeB, "Trace replay command size mismatch");
++        cq.publish(last_sizeB, /*stall_prefetcher=*/true);
++    } else {
++        const uint32_t first_sizeB = head_sizeB + ack_wait_sizeB;
++        HugepageDeviceCommand first(metal_ctx, cq.issue_queue_reserve(first_sizeB), first_sizeB);
++        write_head(first);
++        write_ack_wait(first);
++        TT_FATAL(first.write_offset_bytes() == first_sizeB, "Trace replay command size mismatch");
++        cq.publish(first_sizeB);
++        write_prologue();
++        HugepageDeviceCommand last(metal_ctx, cq.issue_queue_reserve(exec_buf_sizeB), exec_buf_sizeB);
++        write_exec_buf(last);
++        TT_FATAL(last.write_offset_bytes() == exec_buf_sizeB, "Trace replay command size mismatch");
++        cq.publish(exec_buf_sizeB, /*stall_prefetcher=*/true);
++    }
++}
++
++}  // namespace
++
+ void issue_trace_commands(
+     distributed::MeshDevice* mesh_device,
+     HostCq& cq,
+     const TraceDispatchMetadata& dispatch_md,
+     const DispatchArray<uint32_t>& expected_num_workers_completed,
+-    const DispatchArray<LaunchMessageRingBufferState>& worker_launch_message_buffer_state) {
++    const DispatchArray<LaunchMessageRingBufferState>& worker_launch_message_buffer_state,
++    const TracePrologue* prologue) {
+     MetalContext& metal_ctx = cq.backing().context();
++    if (prologue != nullptr) {
++        issue_trace_commands_with_prologue(
++            mesh_device, cq, dispatch_md, expected_num_workers_completed, worker_launch_message_buffer_state, *prologue);
++        return;
++    }
+     void* cmd_region = cq.issue_queue_reserve(dispatch_md.cmd_sequence_sizeB);
+ 
+     HugepageDeviceCommand command_sequence(metal_ctx, cmd_region, dispatch_md.cmd_sequence_sizeB);
+diff --git a/tt_metal/impl/trace/dispatch.hpp b/tt_metal/impl/trace/dispatch.hpp
+index 8cdc04d9..28734fdc 100644
+--- a/tt_metal/impl/trace/dispatch.hpp
++++ b/tt_metal/impl/trace/dispatch.hpp
+@@ -7,6 +7,7 @@
+ #include <tt-metalium/mesh/legacy/device.hpp>
+ #include <cstdint>
+ #include <cstddef>
++#include <optional>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -50,12 +51,27 @@ struct TraceDispatchMetadata {
+         trace_buffer_address(buf_address) {}
+ };
+ 
++// TT_METAL_TRACE_PRELOAD_FIRST: the first program's kernel-config commands, issued by the host with the replay.
++struct TracePrologue {
++    // Fetch-queue entries back to back, and the size of each.
++    const std::vector<uint32_t>* commands = nullptr;
++    const std::vector<uint32_t>* entry_sizes = nullptr;
++    // true: issued between the replay go signal and the wait for the workers' acknowledgements, i.e. while the
++    // previous replay's last programs may still run (only valid after a replay of the same trace, see
++    // FDMeshCommandQueue::submit_replay_buffer). false: issued after that wait, where the trace's own first program
++    // would have written them.
++    bool before_barrier = false;
++    // With before_barrier: first wait until the worker completion counter reaches this value.
++    std::optional<uint32_t> wait_count;
++};
++
+ void issue_trace_commands(
+     distributed::MeshDevice* mesh_device,
+     HostCq& cq,
+     const TraceDispatchMetadata& dispatch_md,
+     const DispatchArray<uint32_t>& expected_num_workers_completed,
+-    const DispatchArray<LaunchMessageRingBufferState>& worker_launch_message_buffer_state);
++    const DispatchArray<LaunchMessageRingBufferState>& worker_launch_message_buffer_state,
++    const TracePrologue* prologue = nullptr);
+ 
+ uint32_t compute_trace_cmd_size(ContextId context_id, uint32_t num_sub_devices);
+ 
+diff --git a/tt_metal/llrt/rtoptions.cpp b/tt_metal/llrt/rtoptions.cpp
+index 5d9cfd49..8b1637ca 100644
+--- a/tt_metal/llrt/rtoptions.cpp
++++ b/tt_metal/llrt/rtoptions.cpp
+@@ -188,6 +188,7 @@ enum class EnvVarID {
+     TT_METAL_NOC_DEBUG_WATERMARK_MARGIN_MS,        // NOC debug dump: mid-run watermark margin (ms)
+     TT_METAL_DISPATCH_PROGRESS_UPDATE_MS,          // Dispatch kernel progress update period in milliseconds
+     TT_METAL_DISPATCH_TELEMETRY_DISABLE,           // Dispatch telemetry
++    TT_METAL_TRACE_PRELOAD_FIRST,                  // Write a replayed trace's first kernel config early
+ 
+     // ========================================
+     // WATCHER SYSTEM
+@@ -1798,6 +1799,20 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
+             this->dispatch_telemetry_disabled = is_env_enabled(value);
+             break;
+ 
++        // TT_METAL_TRACE_PRELOAD_FIRST
++        // When the same trace is replayed back to back, write the kernel config of its first program (runtime args,
++        // CB / semaphore config and, where its ring regions allow, binaries) while the previous replay's last
++        // programs still run, instead of after the replay barrier.
++        // A bit mask; 0: off (default), any other value: on. Bit 1 (2): steer the trace's kernel-config ring
++        // allocation to keep the first program's non-binary region free for the rest of the trace where that costs no
++        // stall. Bit 2 (4): never write the first program's binary early. Bit 3 (8): reserve that region for the
++        // whole trace (costs its size of ring space; later programs may stall where they did not before). Bit 4 (16):
++        // split as with the other bits but never take the early path (tests the fallback).
++        // Applies to traces captured while it is set. Usage: export TT_METAL_TRACE_PRELOAD_FIRST=1
++        case EnvVarID::TT_METAL_TRACE_PRELOAD_FIRST:
++            this->trace_preload_first = std::stoul(value);
++            break;
++
+         // ========================================
+         // WATCHER SYSTEM
+         // ========================================
+diff --git a/tt_metal/llrt/rtoptions.hpp b/tt_metal/llrt/rtoptions.hpp
+index 0c3478f9..dd2a68d4 100644
+--- a/tt_metal/llrt/rtoptions.hpp
++++ b/tt_metal/llrt/rtoptions.hpp
+@@ -447,6 +447,9 @@ class RunTimeOptions {
+     // Disable dispatch telemetry
+     bool dispatch_telemetry_disabled = false;
+ 
++    // Trace replay: write the first program's kernel config before the replay barrier (0 off, 1 on, 2 on + steering)
++    uint32_t trace_preload_first = 0;
++
+     // Using MGD 2.0 syntax for mesh graph descriptor
+     bool use_mesh_graph_descriptor_2_0 = false;
+ 
+@@ -1167,6 +1170,7 @@ public:
+     uint32_t get_dispatch_progress_update_ms() const { return dispatch_progress_update_ms; }
+ 
+     bool get_dispatch_telemetry_disabled() const { return dispatch_telemetry_disabled; }
++    uint32_t get_trace_preload_first() const { return trace_preload_first; }
+ 
+     // Mesh graph descriptor version accessor
+     bool get_use_mesh_graph_descriptor_2_0() const { return use_mesh_graph_descriptor_2_0; }

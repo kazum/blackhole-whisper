@@ -1,0 +1,39 @@
+Whisper large-v3-turbo on Tenstorrent Blackhole
+Copyright 2026 the authors of this repository
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository contains material derived from tt-metal (https://github.com/tenstorrent/tt-metal, commit
+81a44138081ce3bc54697e48250bc1b721397bd9), Copyright Tenstorrent USA, Inc. / Tenstorrent AI ULC, licensed under the
+Apache License, Version 2.0:
+
+  whisper/kernels/gmm_compute.cpp, whisper/kernels/gmm_ln_compute.cpp
+      derived from ttnn/cpp/ttnn/operations/matmul/device/kernels/compute/
+      bmm_large_block_zm_fused_bias_activation_gathered.cpp
+  whisper/kernels/fc1g_compute.cpp (tanh_lean_init, gelu_tanh_lean)
+      adapted from tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_gelu.h
+  whisper/tools/trace_ring_sim/sta.py
+      Python port of tt_metal/impl/dispatch/simple_trace_allocator.cpp
+  tt-metal-dev/patches/*.patch
+      modifications of tt-metal source files
+  several kernels under whisper/kernels/ inline short initialisation sequences of tt-metal's matmul API
+  (tt_metal/hw/inc/api/compute/matmul.h) and NoC write helpers with other parameters
+
+tt-metal's own NOTICE file begins:
+
+  tt-metal
+  Copyright 2026 Tenstorrent USA, Inc.
+
+  Licensed under the Apache License, Version 2.0
+
+The model (openai/whisper-large-v3-turbo) and the audio datasets are not part of this repository. Files made from
+datasets (reference outputs for FLEURS audio, token counts of WikiText-103 and of Japanese Wikipedia, vocabulary
+lists made from the counts) are not part of it either: they are in the separate repository
+https://github.com/kazum/blackhole-whisper-data (git submodule whisper/refdata) under CC BY-SA 4.0, with their sources
+named there.
+
+Files of this repository made from the Whisper tokenizer:
+
+  whisper/vocab_groups.json, whisper/vocab/keep_en_script*.json, whisper/vocab/keep_en_full.json
+      groupings and lists of token ids of the Whisper tokenizer (https://huggingface.co/openai/whisper-large-v3-turbo,
+      MIT according to the model card)

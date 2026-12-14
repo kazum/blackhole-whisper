@@ -1,0 +1,6 @@
+#!/bin/bash
+# ttrun "<command>": run a command in the ttw container (cwd /tt) with exclusive use of the Blackhole card.
+# Every job that opens the device must go through this wrapper so that jobs from different sessions never overlap.
+# Environment: TT_CONTAINER (default ttw), TT_DEVICE_LOCK (default <repo>/.device.lock).
+ROOT=$(cd "$(dirname "$0")" && pwd)
+exec flock "${TT_DEVICE_LOCK:-$ROOT/.device.lock}" docker exec -e HF_HUB_OFFLINE=1 "${TT_CONTAINER:-ttw}" bash -c "cd /tt && $*"

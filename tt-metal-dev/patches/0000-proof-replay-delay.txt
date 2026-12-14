@@ -1,0 +1,13 @@
+0000-proof-replay-delay.patch (test only, not for upstream)
+
+What: dispatch_s (cq_dispatch_subordinate.cpp, non-FDS go path) spins 2,700 wall-clock ticks (2 us) after "all
+workers done" and before the go multicast, only when the go signal is RUN_MSG_REPLAY_TRACE (the reset sent at the
+start of every trace replay, impl/trace/dispatch.cpp:51-63).
+
+Why: proof that a modified device-side source placed in a copy of the runtime root (TT_METAL_RUNTIME_ROOT=<copy>,
+TT_METAL_CACHE=<own cache>) is compiled and used. Expected effect: every trace replay +2.0 us on the device, so a
+one-step trace +2.0 us per token and a two-step trace +1.0 us per token in gapx.py; no change in any result.
+
+Safety: it only delays a go signal; no state, address or count changes. Applied in a runtime copy only.
+Apply: cd <runtime root> && patch -p0 < 0000-proof-replay-delay.patch (paths are relative to the root that holds
+tt_metal/).

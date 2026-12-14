@@ -1,0 +1,128 @@
+--- tt_metal/impl/dispatch/kernels/cq_dispatch.cpp	2026-12-13 16:09:27.519771072 +0900
++++ tt_metal/impl/dispatch/kernels/cq_dispatch.cpp	2026-12-13 16:34:55.017051745 +0900
+@@ -20,6 +20,7 @@
+ #include "tt_metal/impl/dispatch/kernels/realtime_profiler.hpp"
+ #include "tt_metal/impl/dispatch/kernels/telemetry.hpp"
+ #include "hostdevcommon/dispatch_telemetry_types.hpp"
++#include "tt_metal/impl/dispatch/kernels/tm_stamp.h"  // [tm stamps]
+ 
+ #include <array>
+ 
+@@ -411,6 +412,7 @@
+ #if !defined(FABRIC_RELAY)
+     noc_async_write_clear_pcie_state(noc_index, NCRISC_WR_CMD_BUF);
+ #endif
++    tm_stamp(0, 0x400u);  // [tm stamps] write to host done
+ }
+ 
+ void process_exec_buf_end_h() {
+@@ -1134,6 +1136,7 @@
+ #endif
+     }
+     WAYPOINT("PWD");
++    tm_stamp(0, 0x200u | (flags << 12) | (count & 0xfffu) << 20);  // [tm stamps] wait satisfied
+ 
+ #ifdef ARCH_QUASAR
+     if (clear_stream) {
+@@ -1253,6 +1256,7 @@
+ #endif
+         noc_async_write_barrier();
+     }
++    tm_stamp(0, 0x300u);  // [tm stamps] notify dispatch_s (writes before it acked)
+     uint16_t index_bitmask = load_aligned<uint16_t>(&cmd->notify_dispatch_s_go_signal.index_bitmask);
+ 
+     while (index_bitmask != 0) {
+@@ -1286,6 +1290,7 @@
+     invalidate_l2_cache_range(cmd_ptr, sizeof(CQDispatchCmdLarge));
+ #endif
+     volatile CQDispatchCmd tt_l1_ptr* cmd = reinterpret_cast<volatile CQDispatchCmd tt_l1_ptr*>(cmd_ptr);
++    tm_stamp(0, 0x100u | (uint32_t)cmd->base.cmd_id);  // [tm stamps] command entry
+     DeviceTimestampedData("process_cmd_d_dispatch", (uint32_t)cmd->base.cmd_id);
+     // No handler may inherit PCIe routing left open by the previous command.
+     ASSERT(noc_cmd_bufs_mid_clear(noc_index), DebugAssertNocMidNotClearedTripped);
+@@ -1589,6 +1594,13 @@
+     noc_v3_cq_state_reset();
+ #endif
+     set_l1_data_cache<true>();
++    {  // [tm stamps] header
++        volatile uint32_t* h = reinterpret_cast<volatile uint32_t*>(TM_LOG_BASE);
++        h[1] = MY_NOC_X | (MY_NOC_Y << 8);
++        h[2] = UPSTREAM_NOC_X | (UPSTREAM_NOC_Y << 8);
++        h[4] = 0;
++        h[0] = 0x544D5354u;
++    }
+ #if defined(FABRIC_RELAY)
+     DPRINT("dispatch_{}{}: start (fabric relay. 2d = {})\n", is_h_variant, is_d_variant, is_2d_fabric);
+ #else
+--- tt_metal/impl/dispatch/kernels/cq_dispatch_subordinate.cpp	2026-12-13 16:09:27.519771072 +0900
++++ tt_metal/impl/dispatch/kernels/cq_dispatch_subordinate.cpp	2026-12-13 17:42:31.093077017 +0900
+@@ -25,6 +25,7 @@
+ #ifdef FDS_SIGNALLING
+ #include "overlay/fds_signalling.hpp"
+ #endif
++#include "tt_metal/impl/dispatch/kernels/tm_stamp.h"  // [tm stamps]
+ 
+ #include <array>
+ 
+@@ -656,7 +657,9 @@
+ #if !DEVICE_PRINT_DISPATCH_ENABLED
+         wait_for_workers(wait_count, wait_stream);
+ #endif
++        tm_stamp(1, 0x1300u | (go_signal_value >> 24));  // [tm stamps] workers done
+         issue_go_signal_mcast_noc_write();
++        tm_stamp(1, 0x1400u | (go_signal_value >> 24));  // [tm stamps] go multicast issued
+     } else {
+         wait_for_workers(wait_count, wait_stream);
+     }
+@@ -672,6 +675,7 @@
+     volatile tt_l1_ptr uint32_t* sync_sem_addr =
+         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dispatch_s_sync_sem_base_addr + sync_index * L1_ALIGNMENT);
+ 
++    tm_stamp(1, 0x1100u | (load_aligned<uint32_t>(&cmd->mcast.go_signal) >> 24));  // [tm stamps] go command seen
+     WAYPOINT("DCW");
+     // Wait for notification from dispatch_d, signalling that it's safe to send the go signal
+     uint32_t& mcasts_sent = num_mcasts_sent[sync_index];
+@@ -685,6 +689,7 @@
+ #endif
+     }
+     mcasts_sent++;  // Go handed over by dispatch_d -> update counter
++    tm_stamp(1, 0x1200u);  // [tm stamps] notify from dispatch_d seen
+ 
+     // The go signal embedded in the command does not meet NOC alignment requirements, but cmd_ptr does
+     // (the prefetcher writes it over the NOC), so the go signal is copied there. storage_offset lands that
+@@ -831,6 +836,11 @@
+     noc_v3_cq_state_reset();
+ #endif
+     set_l1_data_cache<true>();
++    {  // [tm stamps] header
++        volatile uint32_t* h = reinterpret_cast<volatile uint32_t*>(TM_LOG_BASE);
++        h[5] = 0;
++        h[3] = 1;
++    }
+     DPRINT("dispatch_s : start\n");
+     // Initialize customized command buffers.
+     dispatch_s_wr_reg_cmd_buf_init();
+--- /dev/null	2026-12-11 16:45:05.787173535 +0900
++++ tt_metal/impl/dispatch/kernels/tm_stamp.h	2026-12-13 16:36:00.549589648 +0900
+@@ -0,0 +1,21 @@
++// [tm measurement patch, not for upstream] Wall-clock stamps of dispatch events in an unused part of the dispatch
++// core's L1 (above the dispatch buffers, which end below 0xC0000 on Blackhole with one CQ). Read by the host with
++// ttnn.cluster.read_from_core. Layout (32-bit words at TM_LOG_BASE):
++//   [0] magic 0x544D5354, [1] dispatch_d NOC xy (MY_NOC_X | MY_NOC_Y << 8), [2] prefetcher xy, [3] dispatch_s seen,
++//   [4] dispatch_d entry count, [5] dispatch_s entry count,
++//   dispatch_d entries (tag, tick) at +0x100, dispatch_s entries at +0x10100; 8192 entries each, ring.
++#pragma once
++#include <stdint.h>
++#define TM_LOG_BASE 0x150000u
++#define TM_LOG_ENTRIES 8192u
++FORCE_INLINE uint32_t tm_now() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
++FORCE_INLINE void tm_stamp(uint32_t which, uint32_t tag) {
++    const uint32_t t = tm_now();
++    volatile uint32_t* h = reinterpret_cast<volatile uint32_t*>(TM_LOG_BASE);
++    const uint32_t i = h[4 + which];
++    volatile uint32_t* e = reinterpret_cast<volatile uint32_t*>(TM_LOG_BASE + 0x100u + which * 0x10000u) +
++                           2 * (i & (TM_LOG_ENTRIES - 1));
++    e[0] = tag;
++    e[1] = t;
++    h[4 + which] = i + 1;
++}

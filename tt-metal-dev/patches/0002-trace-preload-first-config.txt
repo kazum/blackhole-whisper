@@ -1,0 +1,224 @@
+0002-trace-preload-first-config: write a trace's first-program kernel config before the replay barrier when the
+same trace is replayed back to back (TT_METAL_TRACE_PRELOAD_FIRST, off by default)
+
+Applies to tt-metal 81a4413 (git apply). Host library only; no firmware, kernel or trace-buffer-format change.
+The touched functions are unchanged on main as of 2026-12-13 (see "Porting").
+
+
+1. Motivation
+
+A traced autoregressive decoder loop replays the same trace once per token (or once per k tokens). Between two
+replays the command queue issues: dispatch_s notify, the REPLAY go multicast (sent by dispatch_s once every worker
+is done), a dispatch_d WAIT for the workers' acks, then EXEC_BUF of the trace. The trace's first program has
+stall_first with sync 0 and its kernel config (runtime args, CB/semaphore config, binaries) is only written after
+that barrier. Inside a trace the next program's config is written while the previous program runs, so only the first
+program after the barrier pays for it.
+
+Measured on a Blackhole p150b with dispatcher timestamps (separate measurement patch), a traced autoregressive
+decoder loop, two token steps per trace (10 programs), kernel end to next kernel start = about 8.0 us:
+  barrier handshake (all done -> go -> acks -> EXEC_BUF -> first stall)   1.3 us
+  first program's kernel config (unique RTAs, CB config, 32 KB binaries)  6.5 us   (binaries 2.1 of it)
+  launch message, notify, go                                              0.2 us
+Synthetic (100 cores, unique runtime args, 20 us kernels): 6.56 us between replays, 0.32 us between programs
+inside a trace.
+
+When the same trace is replayed back to back the kernel-config ring of every worker is, at the start of the next
+replay, exactly as the trace's last programs left it, and the trace allocator (SimpleTraceAllocator) knows that
+layout at capture time. If the first program's ring regions are disjoint from those of the programs still running
+at the end of the trace, its config can be written before the barrier, while they run.
+
+
+2. Design
+
+Capture (FDMeshCommandQueue::record_end), only when the option is set and the trace qualifies (section 3):
+- SimpleTraceAllocator::allocate_trace_programs records the Tensix ring regions (non-binary, binary) of every
+  program and, at the end, analyse_first_program_preload computes for the first program P0:
+    nonbinary_wait_pos  = last position j >= 1 whose regions overlap P0's non-binary region (0 if none),
+    full_wait_pos       = the same for P0's non-binary + binary regions,
+    binary_resident     = no later program writes P0's binary region, except the same program at the same address,
+  plus each position's completion count and the position of the trace's last in-trace stall. A wait position of
+  n-1 (the last program) means "not possible".
+- Mode: resident (binary still in the ring after a replay: the early part is the non-binary config plus the
+  prefetcher-cache setup of the binary, so the prefetcher's ring-buffer cache evolves as without the option), full
+  (non-binary + binary written early), or non-binary (binary stays after the barrier).
+- P0's commands are split (program_dispatch::for_each_program_config_chunk / for_each_program_launch_chunk, the same
+  chunk order as for_each_program_command_sequence_chunk):
+    config part: preamble (SET_WRITE_OFFSET), runtime args, config buffer, [binary setup, binary writes],
+                 wait_barrier  -> kept on the host in MeshTraceDescriptor::first_program_prologue
+    launch part: [stall], [binary setup + binary in non-binary mode], launch message, go  -> trace stream
+  The launch message stays after the barrier (REPLAY resets the launch-message read pointer to slot 0, and slot 0
+  may belong to a still-running program of the previous replay).
+
+Replay (submit_replay_buffer -> trace_dispatch::issue_trace_commands):
+- early (the previous work on this CQ was a replay of the same trace, nothing published since, same sub-device
+  manager):
+    entry 1: notify dispatch_s, REPLAY go, [dispatch WAIT_STREAM >= completion count of position w]
+    entries: early config part (each <= max_prefetch_command_size)
+    entry n: ack WAIT (+CLEAR), EXEC_BUF (stall_prefetcher)
+  The WAIT is omitted when the trace's own last stall already covers position w.
+- fallback (anything else):
+    entry 1: notify, REPLAY go, ack WAIT;  entries: full config part;  entry n: EXEC_BUF (stall_prefetcher)
+  i.e. the same commands in the same order as without the option, split over several fetch-queue entries.
+- The original single-entry path is untouched when the trace has no prologue (option off, trace not split,
+  command lists).
+
+Ring allocation steering (only with the option): bit 1 (2) soft (overlapping P0's non-binary region costs 1e7,
+above any eviction cost, below any stall), bit 3 (8) reserve (no placement may overlap it while another placement
+exists; if none exists the reservation is dropped and the allocation is made as today, and the analysis then sees
+the overlap and does not split). The reserved space is P0's non-binary size (912 B of 70,704 B for the decoder trace
+above, 416 B in the synthetic test). The binary is not reserved. A trace that does not fit fails as today: the
+allocator only loses candidate placements while another exists.
+Other bits: 4 never write the binary early; 16 split but always take the fallback (tests the fallback).
+
+
+3. Invariants and how they are enforced (line numbers: patched source)
+
+1. Launch-message slot 0 / launch order: only config moves before the barrier; the launch message and go stay in
+   the trace (for_each_program_launch_chunk, impl/program/dispatch.cpp:3237; record_end writes them to the trace
+   buffer, distributed/fd_mesh_command_queue.cpp:2252-2279).
+2. Predecessor: early only if the predecessor is the same trace descriptor (weak_ptr), the same sub-device manager,
+   and no fetch-queue entry was published on any device since (HostCq::fetch_entries_written, host_cq.cpp/.hpp),
+   fd_mesh_command_queue.cpp:1835-1846. Any program, read, write, event, finish, other trace or record_begin publishes
+   an entry or calls invalidate_trace_preload_predecessor (enqueue_mesh_workload :433, enqueue_write_shard_to_core
+   :677, enqueue_write_dram_core_counter :724, finish_nolock :860, write_shard_to_device :957, reset_worker_state
+   :1310, submit_replay_buffer :1846, record_begin :1891, reset_prefetcher_cache_manager :2392,
+   wait_for_completion :2408). The predecessor is recorded only after a replay with a prologue (:1876-1885).
+3. Disjoint regions: SimpleTraceAllocator::analyse_first_program_preload (simple_trace_allocator.cpp:455-525) checks
+   every later program's non-binary and binary regions on every programmable core type index; a wait position w <
+   n-1 is required, and the replay waits for position w's completion count unless the trace's last stall already
+   covers it (fd_mesh_command_queue.cpp:2247-2251, trace/dispatch.cpp:137-149). Programs on other core types or with
+   a binary outside the ring are not split (outside_tensix_ring). Steering and reservation
+   (simple_trace_allocator.cpp:31-64, 182-191) are checked, not trusted: the analysis runs after the allocation.
+4. Runtime-arg patches: a trace with per-device runtime args (MeshTraceData::DevicePatch) is not split
+   (fd_mesh_command_queue.cpp:2033); the trace buffer is immutable after capture and the prologue is a copy of the
+   same command bytes the trace would hold (the cached program command sequence at capture time).
+5. Semaphores / CB config of P0: written into P0's own non-binary region, covered by (3).
+6. Watcher / profiler / real-time profiler: not split when enabled (fd_mesh_command_queue.cpp:1951-1953).
+Further conditions (each: trace left as today, reason logged): one device range, one hardware CQ, dispatch_s on the
+dispatch_d core, at least two programs, single sub-device, every program a multicast-go program with workers, no
+dummy go signals, P0 without CrossNodeDFB, P0 metadata as expected (send_binary, stall_first with sync 0), every
+config chunk fits a fetch-queue entry. TT_FATALs check the replay command sizes (trace/dispatch.cpp:50-62, 132-168).
+
+
+4. Test results (Blackhole p150b, one card, 81a4413 + this patch; A = unmodified build, B0 = patched with the
+option off, B1 = patched with TT_METAL_TRACE_PRELOAD_FIRST=9 unless stated)
+
+Correctness probe (16 programs on 10x10 cores, each data-movement kernel checks unique runtime args, common args and
+a semaphore against a per-program signature before and after a spin; N programs per trace, 100 back-to-back
+replays): N = 1, 2, 7, 8, 9, 16 with and without a read+event between replays; a 10-program pattern trace; a
+different trace interleaved (A A B A, A A C C A B); eager programs between replays (including P0's own program);
+read+event, host write, synchronize between replays. All OK with A, option 1, option 3, option 9 and option 25
+(forced fallback). Modes seen: resident (2 programs), full (8, 16 programs), non-binary (7, 9 with steering);
+not split: 1 program, 7 and 9 programs without steering (the last program reuses P0's slot).
+
+Synthetic replay gap (us between the last kernel end of replay i and the first kernel start of replay i+1,
+2 programs per trace): A 6.62, B1 1.94; with a read+event between replays A 9.44, B1 8.75 (fallback).
+One-program traces are never split.
+
+Decoder loop (gapx), us per token, median of 6 x 48 tokens per run, k = token steps per trace (k1 = 5 programs,
+k2 = 10), "+rd" = from_device + record_event between replays (every replay takes the fallback), "+poll" = the
+host polls an L1 word (no command-queue traffic between replays). Default pad; individual runs:
+  ja      k1      k1+rd   k1+poll k2      k2+rd   k2+poll
+  A       153.05  155.67  152.81  149.34  151.19  149.32
+          153.11  155.72  152.76  149.35  151.24  149.30
+          153.10  155.72  152.70  149.35  151.10  149.29
+          153.13  155.38  152.73  149.40  151.25  149.30
+          153.09  155.62  152.63  149.35  150.91  149.13
+          153.08  155.68  152.85  149.42  150.91  149.29
+          153.04  155.74  152.76  149.38  151.28  149.34
+          153.07  155.58  152.98  149.40  151.29  149.34
+          152.72  155.39  152.67  148.96  150.88  148.97
+  B0      153.11  155.68  152.85  149.43  151.19  149.29
+          153.01  155.64  152.94  149.36  151.19  149.29
+          153.03  155.53  152.60  149.33  151.21  149.24
+          152.71  155.36  152.66  148.96  150.90  148.95
+          153.07  155.68  152.79  149.39  151.22  149.28
+  B1      152.42  158.38  152.32  147.80  151.16  147.70
+          151.94  157.94  151.93  147.72  151.13  147.29
+          152.33  157.95  152.17  147.72  151.11  147.61
+          152.35  158.25  152.24  147.73  151.12  147.68
+          152.30  158.26  152.20  147.68  151.10  147.59
+          151.92  157.88  151.92  147.34  150.76  147.27
+  en
+  A       190.68  193.33  190.60  187.09  189.07  187.05
+          191.01  193.58  190.94  187.44  189.32  187.40
+          190.84  193.64  190.97  187.45  189.40  187.37
+  B0      191.09  193.62  190.64  187.51  189.08  187.43
+          191.07  193.60  190.95  187.51  189.40  187.40
+  B1      190.42  196.37  190.35  186.04  189.39  185.97
+          190.42  196.31  190.15  186.06  189.41  185.97
+          190.00  195.93  189.93  185.63  189.00  185.66
+          189.99  196.36  190.31  186.07  189.40  186.00
+Option 1 (no steering), ja: 153.08 155.72 153.02 149.37 151.25 149.30 / 152.64 155.32 152.65 148.97 150.87 148.93 /
+153.12 155.70 152.71 149.37 151.27 149.35 (the loop's k1 and k2 traces are not split: the last program takes the
+first program's non-binary slot). Option 3 (soft steering), ja: 151.93 157.87 151.84 149.02 150.89 148.96 /
+152.31 157.92 151.88 149.40 151.12 149.33 (k1 split, k2 not).
+B0 equals A except one B0 run (and one A run) about 0.4 us lower in every column; with the option off the code
+paths are the same as A's (no prologue, no allocator change).
+k2 gains about 1.6 us/token (ja) and 1.4 us/token (en), i.e. about 3.0-3.2 us per replay; k1 gains about
+0.8 us/token.
+
+Fallback cost: with a read+event between replays every replay takes the fallback; k1+rd is 2.3-2.9 us/token
+slower than A, k2+rd unchanged. Forcing the fallback without reads (option 25): k1 155.95 vs A 152.72, k2 149.48
+vs 148.96. The full config part is fetched by the prefetcher from the host issue queue (22.5 KB for this loop)
+instead of from the DRAM trace buffer.
+
+Full pipeline (120 clips, the decoder loop runs the k2 trace, tokens read by polling): token ids identical to the
+reference on 120/120 clips for every run (ja A x3, B1 x3, en A, B1). Median loop time per utterance:
+  ja  A 7.065 / 7.068 / 7.067 ms, B1 6.991 / 6.988 / 6.987 ms (-77 us; DONE line 0.150 -> 0.148 ms/token)
+  en  A 4.520 ms, B1 4.492 ms (-28 us; 0.188 -> 0.187 ms/token)
+The other stages (encoder, prefix traces, which are split too) are unchanged.
+
+Stress runs of the same pipeline with B1 (outputs compared with reference runs of the unmodified build): forced
+decoder-loop fallback (30 clips), sampling (30 clips), two languages alternating with separate traces (200 clips),
+re-running the first token on every clip (120 clips): identical on 30/30, 30/30, 200/200 and 120/120. The card
+passed a health check after every batch.
+
+Pad sensitivity (the loop pads one program's non-binary config to steer the stock allocator; B1, k1 / k2):
+  pad      0              256            512            768 (default)  1024           1152
+  ja  151.98/147.27  151.89/147.18  152.26/147.57  152.30/147.68  152.29/147.79  152.26/150.36
+  en  190.41/185.88  189.90/185.86  190.31/185.90  189.99/186.07  189.94/186.03  190.37/188.94
+(An earlier stock measurement, not repeated here, gave k1 156.0 at pad 0; with the option the pad no longer
+matters for k1. Best: 1:256 for ja and en, within run-to-run noise of 0; the default 1:768 is kept.)
+
+
+5. Limitations
+
+- The fallback path is slower than today when the trace's first program has a large config (see above), because
+  the config part comes from host memory. Workloads that interleave reads or events with every replay should not
+  set the option. A DRAM copy of the unsplit trace (or of the prologue) would remove this; not done here.
+- Only single-device-range, single-sub-device, single-CQ traces with dispatch_s; one card tested.
+- Only the first program is moved. One-program traces gain nothing (the program still running at the end of a
+  replay is the first program itself).
+- Binaries are written early only when the ring allows it; in the measured decoder loop the first program's
+  32 KB binary region is reused by the trace's last programs, so only the non-binary config moves (non-binary mode)
+  and about 3.2 of the 6.5 us are hidden.
+- The reservation can make later programs of the trace stall where they did not (not observed on this loop; the
+  allocator weighs it like any other placement).
+- Light Metal capture/replay uses the legacy trace descriptor and is not affected (traces replayed through it are
+  never split).
+- Host-side direct L1 writes that bypass the command queue (e.g. debug tools writing a worker's kernel-config ring)
+  between two replays are not detected.
+- A gtest (tests/tt_metal/tt_metal/dispatch/dispatch_util/test_simple_trace_allocator.cpp, five
+  FirstProgramPreload* cases) is included but was not built or run.
+- 2026-12-14: the trace of the test FirstProgramPreloadLastProgramOverlapsWithoutSteering was corrected (8 programs,
+  not 9: with 9 the eighth program already takes the first program's slot and the ninth goes elsewhere).
+
+
+6. Open questions
+
+- Is a second, unsplit DRAM trace buffer for the fallback acceptable (trace region cost = trace size again), or
+  should the prologue live in DRAM and be fetched with a second EXEC_BUF?
+- Should the reservation be the default when the option is on (it is needed for the measured loop)?
+- Should the trace allocator also reserve the first program's binary when the ring has room, to make the full mode
+  reachable?
+- Multi-device ranges: the prologue is the same for every device of a range; per-range prologues would extend it.
+
+
+7. Porting
+
+The functions touched (SimpleTraceAllocator, trace_dispatch::issue_trace_commands, MeshTraceDescriptor, HostCq,
+program_dispatch chunk helpers, FDMeshCommandQueue::submit_replay_buffer / record_end / enqueue_trace) are
+byte-identical on tt-metal main as of 2026-12-13 except FDMeshCommandQueue::write_shard_to_device (new
+host_page_stride parameter) and unrelated rtoptions comments; the patch's hunks for those files apply to main with
+offsets of 2-3 lines (checked with patch --dry-run). No further porting is expected.
