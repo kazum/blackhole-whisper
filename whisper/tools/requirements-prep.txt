@@ -1,0 +1,30 @@
+# Python packages of the audio-prep helper (prep_helper.py: PyAV decoding, gain normalisation, Silero VAD) in its own
+# environment /opt/asr-prep/venv (Python 3.12.14, made by tools/make_prep_env.sh), separate from /opt/venv.
+# The VAD parts (faster-whisper's vad.py and silero_vad_v6.onnx, onnxruntime, numpy, av) are the versions all
+# measurements were made with; the rest are faster-whisper's own dependencies, pinned. onnx (+ ml-dtypes) is used once, at
+# environment build, by split_model.py (Silero v6 split into its per-window front end and its recurrent part).
+faster-whisper==1.2.1
+onnxruntime==1.31.0
+numpy==2.5.4
+av==19.0.2
+ctranslate2==4.9.3
+tokenizers==0.23.3
+huggingface-hub==2.7.0
+hf-xet==1.8.2
+tqdm==4.70.1
+anyio==4.16.0
+click==8.5.1
+filelock==4.5.3
+flatbuffers==26.12.11
+fsspec==2026.9.0
+h11==0.16.0
+httpcore2==2.18.1
+httpx2==2.18.1
+idna==3.22
+packaging==26.4
+protobuf==7.37.0
+pyyaml==6.0.4
+truststore==0.10.5
+typing-extensions==4.16.0
+onnx==1.23.2
+ml-dtypes==0.7.0

@@ -700,7 +700,9 @@ class SramDecoder:
         kv_last=True (with logits=False): the last layer only up to its self-attention key/value cache rows (no final
         vector; FusedLayer.merged kv_only) - for steps whose output nothing reads but whose cache rows later steps need.
         vp=1: the vocabulary program also writes the argmax into first["tok"] and increments pos; logits="dump": it
-        leaves the float32 logits in DRAM (row major, returned), logits=True: it does not (returns None)."""
+        leaves the float32 logits in DRAM (row major, returned), logits=True: it does not (returns None).
+        first["ts"] (vp=1, timestamp mode, sram_whisper.py TS_RULES): the timestamp rules' state tensor - the program
+        variant that applies Whisper's timestamp rules (vocab_prog.py run(ts=)) chooses the token."""
         n = len(self.layers)
         assert not kv_last or (not logits and upto is None and n > 1)
         for i, l in enumerate(self.layers[:upto]):
@@ -714,7 +716,7 @@ class SramDecoder:
             return None
         self.ops = n + 1
         if self.vp is not None:
-            self.vp.run(self.tab["vp"], first["tok"], pos, logits=logits == "dump", hist=first.get("hist"))
+            self.vp.run(self.tab["vp"], first["tok"], pos, logits=logits == "dump", hist=first.get("hist"), ts=first.get("ts"))
             return self.tab["vp"]["lg"] if logits == "dump" else None
         return ttnn.matmul(self.fin["y"], self.cold, program_config=self.tab["cold_pc"], memory_config=ttnn.L1_MEMORY_CONFIG,
                            compute_kernel_config=self.mm_k, dtype=BF16)

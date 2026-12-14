@@ -31,6 +31,30 @@ redistribution).
 Each fetch script writes `wav` files and a `meta.json` (file name, reference text) into a directory under
 `whisper/`; `whisper/fleurs_*` and `whisper/heldout/` are in `.gitignore`.
 
+Long test recordings for the server are built from these sets by `whisper/mk_longtest.py` (clips concatenated with
+gaps, silences and random gains; [SERVER.md](SERVER.md)); they are not shipped and stay under the licences of the
+sets they are made from.
+
+## Software and models used by the server's audio preparation
+
+Installed from PyPI into the container's prep environment by `whisper/tools/make_prep_env.sh`
+(`tools/requirements-prep.txt`); nothing of it is in this repository. Licences as stated in the installed packages'
+metadata and licence files:
+
+| | used for | licence |
+|---|---|---|
+| faster-whisper 1.2.1 (SYSTRAN) | its copy of the Silero VAD v6 model (`faster_whisper/assets/silero_vad_v6.onnx`) and its VAD functions (`get_speech_timestamps`, the model call); not its transcription | MIT, Copyright (c) 2023 SYSTRAN |
+| Silero VAD v6 model (Silero Team), as shipped inside faster-whisper | voice-activity detection | MIT, Copyright (c) 2020-present Silero Team (github.com/snakers4/silero-vad); faster-whisper's `vad.py` says its code is adapted from that repository |
+| the split VAD model (`front.onnx`, `rnn.onnx`) | the exact parallel VAD | made from the model above at environment-build time by `whisper/split_model.py` (`onnx.utils.extract_model`); a derivative of the Silero model, generated locally and never redistributed here |
+| PyAV 19.0.2 | decoding and resampling of uploads | BSD-3-Clause |
+| FFmpeg libraries bundled in the PyAV wheel (libavcodec, libavformat, libswresample, ...) | the codecs and the resampler behind PyAV | the libraries report "LGPL version 3 or later" (`av.library_meta`); the wheel also bundles codec libraries (for example libmp3lame, libopus, libx264) under their own licences |
+| onnxruntime 1.31.0 (Microsoft) | running the VAD model | MIT |
+| onnx 1.23.2 | splitting the model (environment build only) | Apache-2.0 |
+| numpy 2.5.4 | everything numeric in the helper | BSD-3-Clause and others (numpy's metadata) |
+
+The pipeline's own environment (`/opt/venv`, `tools/requirements*.txt`) has transformers (Apache-2.0), whose
+`WhisperTimeStampLogitsProcessor` is the reference for the timestamp rules (see `NOTICE`).
+
 ## Data files from the data repository
 
 The reference outputs, the token counts and the vocabulary lists made from the counts are made from other people's

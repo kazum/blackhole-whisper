@@ -28,6 +28,10 @@ case "$1" in
   sets)
     echo "== ja test"; r python3 $S/sram_whisper.py ja /work/fleurs_ja $O/val_ja.jsonl $J; ids $D/g28_ja.jsonl $O/val_ja.jsonl
     echo "== en test"; r python3 $S/sram_whisper.py en /work/fleurs_en $O/val_en.jsonl $E; ids $D/g28_en.jsonl $O/val_en.jsonl;;
+  ts)
+    t() { timeout 700 "$@" 2>&1 | grep --line-buffered -E '^(SUMMARY|BAD|TS_TEST|ERR)|Error|Traceback|TT_FATAL|TT_THROW' | cut -c1-400; }
+    echo "== timestamp rules: shadow, all test clips"; t python3 $S/ts_test.py shadow --n 650
+    echo "== timestamp rules: card-driven = host-driven, all test clips"; t python3 $S/ts_test.py ident --n 650;;
   six_ja|six_en)
     l=${1#six_}; K=$J; [ $l = en ] && K=$E
     for suf in "" _dev _train; do

@@ -25,10 +25,13 @@ First line of defence (--loop-escape on): when the loop rule fires in the greedy
 the repeated p-gram, ban its first token at that position, continue the fast loop (at most 5 times per clip).
 Stock-phrase guard (--guard phrase, the default since 2026-12-14; --guard off = the path without it, exactly): a greedy
 output that is a stock phrase ("Thank you.", "ご視聴ありがとうございました"; STOCK_PHRASES) on >= 2 s of audio is decoded
-again in timestamp mode (decode_timestamps: prompt without <|notimestamps|>, transformers' timestamp rules applied by
-the host to the logits of the same per-token trace; the encoder output and cross-attention K/V of the utterance stay
-on the card) and the text of that pass is returned, unless it hit the token limit, tripped the loop rule, is empty or
-is itself a stock phrase (then the original is kept). No clip of the six FLEURS sets triggers it.
+again in timestamp mode and the text of that pass is returned, unless it hit the token limit, tripped the loop rule,
+is empty or is itself a stock phrase (then the original is kept). No clip of the six FLEURS sets triggers it.
+Timestamp mode (decode_timestamps; also the long-audio path of serve.py): prompt without <|notimestamps|>, the encoder
+output and cross-attention K/V of the utterance stay on the card. transformers' timestamp rules are applied on the card
+by the vocabulary program (TS_RULES=card, the default; the pass free-runs like the greedy loop) or by the host to the
+logits of each step (TS_RULES=host, the reference); same token ids (ts_test.py, docs/TIMESTAMP_RULES.md).
+Environment: TS_RULES (card | host | shadow) and the other switches documented next to their definitions below.
 """
 import argparse, collections, copy, json, os, sys, time, unicodedata, zlib
 import numpy as np
@@ -58,6 +61,18 @@ CAP_RESET = os.environ.get("CAP_RESET", "1") != "0"   # defined token / position
 #      redo), in queue order, so records of steps queued before (run-ahead past the end, a previous utterance or
 #      language, a rewind) can never match.
 TOK_RD = os.environ.get("TOK_RD", "poll")
+# TS_RULES: how decode_timestamps() applies Whisper's timestamp rules (design: docs/TIMESTAMP_RULES.md, model: ts_rules.py).
+#   card (default): the vocabulary program applies the rules (kernel define VP_TSR) and the timestamp-mode loop
+#      free-runs on the card like the greedy loop (TOK_RD=poll records); a token the card flags "undecided" (rule (4)
+#      within 2^-10 of its threshold, or an out-of-range logit) is decided again by the host like a loop-escape rewind.
+#      Same token ids as host (checked on all FLEURS test clips, long audio and interleaved passes; ts_test.py).
+#   host: the host-driven pass as before (per token: one blocking step, logits read, rules on the host); the reference.
+#   shadow (test): host-driven pass with the rules + logits program: at every token the card's choice, flags and next
+#      state are compared with the host's rule, the state transition and the bit-true model (self.ts_stats).
+#   card / shadow need TOK_RD=poll (lookahead > 1) and the prompt trace; otherwise, and for a table without every
+#   timestamp token, decode_timestamps() is the host-driven pass. With host nothing new is allocated or captured.
+TS_RULES = os.environ.get("TS_RULES", "card")
+assert TS_RULES in ("host", "card", "shadow"), f"TS_RULES={TS_RULES}"
 
 # --guard phrase: a no-timestamp output that is one of these stock phrases (after _norm_phrase) on audio of at least
 # GUARD_MIN_S seconds is decoded again in timestamp mode (decode_timestamps). Edit the lists here.
@@ -253,6 +268,24 @@ class SramWhisper:
                 st["ptok"] = [const((1, 1), ttnn.uint32, t) for t in st["prefix"]]
             self.ptok = self.L[self.lang]["ptok"]
         self.redo = 0
+        # TS_RULES=card / shadow: the rules' state (one DRAM page; allocated before the first capture, like the constants
+        # above) and per language its initial value (copied by the timestamp-mode prompt trace) and table ranges
+        self.ts_mode = TS_RULES if (TS_RULES != "host" and self.poll and prompt_trace and self.dec.merged) else "host"
+        self.ts_state, self.ts_undecided, self.ts_last, self.ts_stats = None, 0, None, None
+        if self.ts_mode != "host":
+            import ts_rules as TR
+            self.ts_state = self._ts_tensor([0] * 8)
+            for lang, st in self.L.items():
+                vt = st["tab"]["vp"]
+                try:
+                    cfg = TR.Cfg.from_cols(st["tab"]["cols"], vt["n_valid"], self.eos, self.nots, self.max_init_ts)
+                except (ValueError, AssertionError) as e:
+                    print(f"INFO TS_RULES={self.ts_mode}: {lang} table without the timestamp layout ({e}); host-driven there", flush=True)
+                    cfg = None
+                st.update(ts_cfg=cfg, ts_init=self._ts_tensor(TR.state_init(cfg)) if cfg else None,
+                          ts_ptrace=None, ts1=None, ts2=None, ts_lg=None, ts_masks=None)
+                if cfg is not None:
+                    self.dec.vp.ts_info(vt, cfg)
         del hf
 
     def _max_pos(self):
@@ -742,19 +775,62 @@ class SramWhisper:
 
     def decode_timestamps(self):
         """Greedy pass in timestamp mode on the utterance already on the card (encoder output / cross-attention K/V
-        are untouched by decoding, so the encoder is not run again). Host-driven like decode_sampled: prompt
-        <|startoftranscript|><|lang|><|transcribe|> (the first three prompt rows; the prompt trace holds four) as
-        single steps from position 0, then per token the step that leaves its logits (trace_lg, blocking); the host
-        applies transformers' WhisperTimeStampLogitsProcessor (as generate(return_timestamps=True) runs it, behind the
-        suppression that the table already embodies) and feeds the argmax back. Returns (text without timestamp
-        tokens, ids incl. timestamp tokens and end of text, ms, stop): stop = None (end of text), "limit" (max_new
-        tokens) or "loop" (the greedy pass's early-stop rule on the text tokens tripped; the pass ends there)."""
+        are untouched by decoding, so the encoder is not run again). Returns (text without timestamp tokens, ids incl.
+        timestamp tokens and end of text, ms, stop): stop = None (end of text), "limit" (max_new tokens), "loop" (the
+        greedy pass's early-stop rule on the text tokens tripped; the pass ends there) or "empty" (nothing allowed).
+        TS_RULES=card (default): _decode_ts_card(); host: _decode_ts_host() (same ids); shadow: _decode_ts_shadow()."""
+        st = self.L[self.lang]
+        if self.ts_mode != "host" and st.get("ts_cfg") is not None:
+            return self._decode_ts_shadow() if self.ts_mode == "shadow" else self._decode_ts_card()
+        return self._decode_ts_host()
+
+    def _ts_host_choice(self, lg, out):
+        """transformers' WhisperTimeStampLogitsProcessor (as generate(return_timestamps=True) runs it, behind the
+        suppression that the table already embodies) on one step's logits lg (float32 [n_table], modified), given the
+        token ids `out` emitted so far: the table index chosen, or None if nothing is allowed."""
+        st = self.L[self.lang]
+        if st.get("ts_masks") is None:
+            n, TS0 = self.dec.n_table, self.nots + 1
+            tok = self.idx2tok[:n]
+            st["ts_masks"] = (tok, tok >= TS0, tok < self.eos, tok == self.nots, tok > TS0 + self.max_init_ts)
+        tok, is_ts, below_eos, nots, late_first = st["ts_masks"]
+        TS0 = self.nots + 1
+        lg[self.pad_cols] = float("-inf")
+        lg[nots] = float("-inf")
+        last = len(out) >= 1 and out[-1] >= TS0
+        pen = len(out) < 2 or out[-2] >= TS0
+        if last:                                     # timestamps in pairs
+            lg[is_ts if pen else below_eos] = float("-inf")
+        ts = [t for t in out if t >= TS0]
+        if ts:                                       # no decreasing timestamps (nor <|0.00|> twice)
+            lg[is_ts & (tok < (ts[-1] if last and not pen else ts[-1] + 1))] = float("-inf")
+        if not out:                                  # first token: a timestamp <= max_initial_timestamp
+            lg[~is_ts | late_first] = float("-inf")
+        if not bool(torch.isfinite(lg).any()):       # nothing is allowed (not reachable with a table _guard accepts)
+            return None
+        lp = torch.log_softmax(lg, -1)
+        if lp[is_ts].logsumexp(-1) > lp[~is_ts].max():
+            lg[~is_ts] = float("-inf")
+        return int(lg.argmax())
+
+    def _ts_stop(self, out):
+        """End conditions after out[-1] (as the host-driven pass checks them): (done, stop)."""
+        if out[-1] == self.eos:
+            return True, None
+        if len(out) >= self.max_new:
+            return True, "limit"
+        if out[-1] < self.eos and self.early_stop([t for t in out if t < self.eos]):   # loop rule on the text tokens
+            return True, "loop"
+        return False, None
+
+    def _decode_ts_host(self):
+        """The host-driven pass (TS_RULES=host): prompt <|startoftranscript|><|lang|><|transcribe|> (the first three
+        prompt rows; the prompt trace holds four) as single steps from position 0, then per token the step that leaves
+        its logits (trace_lg, blocking); the host applies the rules (_ts_host_choice) and feeds the argmax back."""
         t0 = time.perf_counter()
-        n, P, TS0 = self.dec.n_table, self.prefix[:3], self.nots + 1
+        n, P = self.dec.n_table, self.prefix[:3]
         assert len(self.prefix) == 4 and int(self.idx2tok[self.prefix[-1]]) == self.nots, "prompt rows"
         tok = self.idx2tok[:n]
-        is_ts, below_eos, nots = tok >= TS0, tok < self.eos, tok == self.nots
-        late_first = tok > TS0 + self.max_init_ts
         self._bump()                                     # (TOK_RD=poll: positions start over)
         self._set(self.pos20, 0); self._set(self.pos1, 0)
         for j, t in enumerate(P):
@@ -763,35 +839,235 @@ class SramWhisper:
         out, stop = [], None
         while True:
             lg = ttnn.to_torch(self.logits).float().reshape(-1)[:n]
-            lg[self.pad_cols] = float("-inf")
-            lg[nots] = float("-inf")
-            last = len(out) >= 1 and out[-1] >= TS0
-            pen = len(out) < 2 or out[-2] >= TS0
-            if last:                                     # timestamps in pairs
-                lg[is_ts if pen else below_eos] = float("-inf")
-            ts = [t for t in out if t >= TS0]
-            if ts:                                       # no decreasing timestamps (nor <|0.00|> twice)
-                lg[is_ts & (tok < (ts[-1] if last and not pen else ts[-1] + 1))] = float("-inf")
-            if not out:                                  # first token: a timestamp <= max_initial_timestamp
-                lg[~is_ts | late_first] = float("-inf")
-            if not bool(torch.isfinite(lg).any()):       # nothing is allowed (not reachable with a table _guard accepts)
+            i = self._ts_host_choice(lg, out)
+            if i is None:
                 stop = "empty"
                 break
-            lp = torch.log_softmax(lg, -1)
-            if lp[is_ts].logsumexp(-1) > lp[~is_ts].max():
-                lg[~is_ts] = float("-inf")
-            i = int(lg.argmax())
             out.append(int(tok[i]))
-            if out[-1] == self.eos:
-                break
-            if len(out) >= self.max_new:
-                stop = "limit"
-                break
-            if out[-1] < self.eos and self.early_stop([t for t in out if t < self.eos]):   # loop rule on the text tokens
-                stop = "loop"
+            done, stop = self._ts_stop(out)
+            if done:
                 break
             self._set(self.tok, i)
             ttnn.execute_trace(self.dev, self.trace_lg, cq_id=0, blocking=True)
+        text = self.proc.decode([t for t in out if t < self.eos], skip_special_tokens=True)
+        return text, out, (time.perf_counter() - t0) * 1e3, stop
+
+    # ---- TS_RULES=card / shadow ----------------------------------------------------------------------------------
+    def _ts_tensor(self, words):
+        """A uint32 [1, 16] DRAM tensor holding words (< 2^31 each)."""
+        w = torch.zeros((1, 16), dtype=torch.int32)
+        w[0, :len(words)] = torch.tensor([int(v) for v in words], dtype=torch.int32)
+        return ttnn.from_torch(w, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT).to(self.dev, ttnn.DRAM_MEMORY_CONFIG)
+
+    def _ts_write(self, words):
+        """Host -> the rules' state (queue order, like _set)."""
+        w = torch.zeros((1, 16), dtype=torch.int32)
+        w[0, :len(words)] = torch.tensor([int(v) for v in words], dtype=torch.int32)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(w, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), self.ts_state)
+
+    def _ts_read(self):
+        """The rules' state as the card holds it (8 words; blocking)."""
+        return [int(v) & 0xFFFFFFFF for v in ttnn.to_torch(self.ts_state).to(torch.int64).reshape(-1)[:8]]
+
+    def _poll_raw(self, p):
+        """_poll, but the whole word 0 of the record (timestamp mode: table column | flags << 16)."""
+        x, y, a = self.ring
+        a += (p & 15) * 16
+        g = self.gen
+        want = ((g << 10) | (p & 1023)) & 0xFFFFFFFF
+        t0 = time.perf_counter()
+        while True:
+            w = np.frombuffer(ttnn.cluster.read_from_core(0, x, y, a, 16), dtype=np.uint32)
+            if int(w[3]) == want:
+                w = np.frombuffer(ttnn.cluster.read_from_core(0, x, y, a, 16), dtype=np.uint32)
+                if int(w[3]) == want and int(w[2]) == g and int(w[1]) == p:
+                    return int(w[0])
+            if time.perf_counter() - t0 > 20:
+                raise RuntimeError(f"TOK_RD=poll: no record for position {p}, generation {g} (slot holds {w.tolist()})")
+
+    def _ts_capture(self, st):
+        """Timestamp-mode traces of the current language (first use): ts_lg (one step with the rules, leaving its
+        logits), ts1 (one step), ts2 (TRACE_STEPS=2: two steps), ts_ptrace (prompt of three tokens - the first two
+        through the layers only, as _capture_prompt - and the rules' initial state). The eager steps before each
+        capture start from token 0, position 0 and the initial state (as CAP_RESET): they write self-attention cache
+        rows inside the prompt rows only, which every pass rewrites before a step reads them."""
+        kv_last = os.environ.get("PROMPT_KV_ONLY", "1") == "1"
+        self._set(self.pos20, 0); self._set(self.pos1, 0); self._set(self.tok, 0)
+        ttnn.copy(st["ts_init"], self.ts_state)
+        first = dict(tok=self.tok, embed=self.embed, pembed=self.pembed, hist=self.hist, ts=self.ts_state)
+
+        def cap(body):
+            body(); ttnn.synchronize_device(self.dev)
+            t = ttnn.begin_trace_capture(self.dev, cq_id=0)
+            body()
+            ttnn.end_trace_capture(self.dev, t, cq_id=0)
+            ttnn.synchronize_device(self.dev)
+            return t
+
+        def prompt():
+            ttnn.copy(self.pos0, self.pos20)
+            for t in st["ptok"][:3]:
+                ttnn.copy(t, self.tok)
+                if t is not st["ptok"][2]:
+                    self.dec.step_merged(self.pos20, dict(tok=self.tok, embed=self.embed, pembed=self.pembed), logits=False,
+                                         kv_last=kv_last)
+                    ttnn.plus_one(self.pos20)
+            ttnn.copy(st["ts_init"], self.ts_state)
+        st["ts_lg"] = cap(lambda: self.dec.step_merged(self.pos20, first, logits="dump"))
+        st["ts1"] = cap(lambda: self.dec.step_merged(self.pos20, first, logits=True))
+        if self.steps2:
+            st["ts2"] = cap(lambda: (self.dec.step_merged(self.pos20, first, logits=True),
+                                     self.dec.step_merged(self.pos20, first, logits=True)))
+        st["ts_ptrace"] = cap(prompt)
+
+    def _ts_queue(self, st, p):
+        """Queue the timestamp-mode loop's next step(s) at position p; returns (p, steps)."""
+        k = 2 if self.steps2 else 1
+        if self.sa_t is not None:
+            assert p + k - 1 < self.sa_t, f"step at position {p + k - 1} >= {self.sa_t} cache positions"
+        ttnn.execute_trace(self.dev, st["ts2"] if self.steps2 else st["ts1"], cq_id=0, blocking=False)
+        return p, k
+
+    def _ts_fallback(self, st, out, hist, hs):
+        """An undecided token: go back to the step that emits out[len(out)] (like _goto), run it with the rules +
+        logits program (blocking), decide on the host (_ts_host_choice), write the token and the state that follows it
+        (ts_rules.transition, the collector's function). Returns the table index or None (nothing allowed)."""
+        import ts_rules as TR
+        k = len(out)
+        pos = 2 + k                                       # (three prompt tokens at 0 .. 2; out[k] comes from position 2 + k)
+        self._bump()
+        self._set(self.pos20, pos); self._set(self.pos1, pos)
+        self._set(self.tok, self.prefix[2] if k == 0 else hist[-1])
+        self._ts_write(hs)
+        ttnn.execute_trace(self.dev, st["ts_lg"], cq_id=0, blocking=True)
+        lg = ttnn.to_torch(self.dec.tab["vp"]["lg"]).float().reshape(-1)[:self.dec.n_table]
+        i = self._ts_host_choice(lg, out)
+        if i is not None:
+            self._set(self.tok, i)
+            self._ts_write(TR.transition(st["ts_cfg"], hs, i))
+        return i
+
+    def _decode_ts_card(self):
+        """TS_RULES=card: the timestamp-mode pass free-running on the card (rules in the vocabulary program), tokens
+        read from the collector's ring as in the greedy loop; undecided tokens through _ts_fallback. Same return value
+        and ids as _decode_ts_host(). Counts: self.ts_last (this pass), self.ts_undecided (all passes)."""
+        import ts_rules as TR
+        t0 = time.perf_counter()
+        st = self.L[self.lang]
+        cfg = st["ts_cfg"]
+        assert len(self.prefix) == 4 and int(self.idx2tok[self.prefix[-1]]) == self.nots, "prompt rows"
+        if st["ts1"] is None:
+            self._ts_capture(st)
+        tok = self.idx2tok[:self.dec.n_table]
+        P = 3
+        self._bump()
+        ttnn.execute_trace(self.dev, st["ts_ptrace"], cq_id=0, blocking=False)
+        ttnn.execute_trace(self.dev, st["ts1"], cq_id=0, blocking=False)       # the step at P - 1 emits out[0]
+        pend, qpos = [(P - 1, 1)], P
+        for _ in range(self.lookahead):
+            pend.append(self._ts_queue(st, qpos))
+            qpos += pend[-1][1]
+        out, hist, hs, stop, und = [], [], TR.state_init(cfg), None, 0
+        done = False
+        while not done:
+            while len(pend) < self.lookahead:
+                pend.append(self._ts_queue(st, qpos))
+                qpos += pend[-1][1]
+            p, k = pend.pop(0)
+            for j in range(k):
+                w0 = self._poll_raw(p + j)
+                ch, fl = w0 & 0xFFFF, w0 >> 16
+                if fl & TR.F_UNDEC:
+                    und += 1
+                    ch = self._ts_fallback(st, out, hist, hs)
+                    pend, qpos = [], P + len(out)         # (stale steps: the generation moved on)
+                    if ch is None:
+                        stop, done = "empty", True
+                        break
+                out.append(int(tok[ch]))
+                hist.append(ch)
+                hs = TR.transition(cfg, hs, ch)
+                done, stop = self._ts_stop(out)
+                if done or not pend and fl & TR.F_UNDEC:
+                    break
+        self.ts_undecided += und
+        self.ts_last = dict(mode="card", tokens=len(out), undecided=und)
+        text = self.proc.decode([t for t in out if t < self.eos], skip_special_tokens=True)
+        return text, out, (time.perf_counter() - t0) * 1e3, stop
+
+    def _decode_ts_shadow(self):
+        """TS_RULES=shadow (test): host-driven like _decode_ts_host (the host's rule decides every token) but with the
+        timestamp-mode traces: per token the card's choice / flags (ring record), its next state and, with
+        TS_SHADOW_MODEL=1 (default), the bit-true model on the same logits are compared. Counts in self.ts_stats
+        (cumulative): tokens, undecided, guess_wrong (undecided and the card's guess != host), choice_mismatch (decided
+        and != host: a bug), state_mismatch (card's next state != transition(card's choice)), model_mismatch (choice,
+        flags or state != the model), layout_mismatch (VocabProg.col_ranges != ts_rules.vp_layout)."""
+        import ts_rules as TR
+        t0 = time.perf_counter()
+        st = self.L[self.lang]
+        cfg = st["ts_cfg"]
+        assert len(self.prefix) == 4 and int(self.idx2tok[self.prefix[-1]]) == self.nots, "prompt rows"
+        if st["ts1"] is None:
+            self._ts_capture(st)
+        S = self.ts_stats = self.ts_stats or dict(tokens=0, undecided=0, guess_wrong=0, choice_mismatch=0,
+                                                  state_mismatch=0, model_mismatch=0, model_checked=0, layout_mismatch=0,
+                                                  first_bad=[])
+        model = os.environ.get("TS_SHADOW_MODEL", "1") == "1"
+        vt = self.dec.tab["vp"]
+        if model and "ts_model" not in st:
+            cores = self.dec.vp.col_ranges(vt)
+            name = "en" if vt["n_valid"] > 20000 else "ja"
+            ref = TR.vp_layout(**TR.LAYOUT[name])["cores"] if vt["n_valid"] == TR.LAYOUT[name]["n_valid"] else None
+            if ref is not None and [list(map(tuple, r)) for r in cores] != [list(map(tuple, r)) for r in ref]:
+                S["layout_mismatch"] += 1
+            st["ts_model"] = (TR.core_cols(cores, vt["n_valid"]), (vt["tsi"]["c0"], vt["tsi"]["c1"]))
+        tok = self.idx2tok[:self.dec.n_table]
+        P = 3
+        self._bump()
+        ttnn.execute_trace(self.dev, st["ts_ptrace"], cq_id=0, blocking=False)
+        ttnn.execute_trace(self.dev, st["ts_lg"], cq_id=0, blocking=True)
+        out, hist, hs, stop = [], [], TR.state_init(cfg), None
+        while True:
+            p = P - 1 + len(out)
+            lg = ttnn.to_torch(vt["lg"]).float().reshape(-1)[:self.dec.n_table]
+            bits = lg.numpy().astype(np.float32).view(np.uint32).astype(np.uint64)
+            i = self._ts_host_choice(lg.clone(), out)
+            w0 = self._poll_raw(p)
+            ch, fl = w0 & 0xFFFF, w0 >> 16
+            nst = self._ts_read()
+            S["tokens"] += 1
+            bad = []
+            if nst != TR.transition(cfg, hs, ch):
+                S["state_mismatch"] += 1
+                bad.append("state")
+            if model:
+                mch, mfl, mst, _ = TR.card_step(cfg, hs, bits, *st["ts_model"])
+                S["model_checked"] += 1
+                if (mch, mfl, mst) != (ch, fl, nst):
+                    S["model_mismatch"] += 1
+                    bad.append(f"model ({mch}, {mfl})")
+            if fl & TR.F_UNDEC:
+                S["undecided"] += 1
+                S["guess_wrong"] += ch != i
+            elif ch != i:
+                S["choice_mismatch"] += 1
+                bad.append("choice")
+            if bad and len(S["first_bad"]) < 20:
+                S["first_bad"].append(dict(lang=self.lang, k=len(out), card=(ch, fl), host=i, state=hs, card_state=nst, what=bad))
+            if i is None:
+                stop = "empty"
+                break
+            out.append(int(tok[i]))
+            hist.append(i)
+            hs = TR.transition(cfg, hs, i)
+            done, stop = self._ts_stop(out)
+            if done:
+                break
+            if ch != i or nst != hs:
+                self._set(self.tok, i)
+                self._ts_write(hs)
+            ttnn.execute_trace(self.dev, st["ts_lg"], cq_id=0, blocking=True)
+        self.ts_last = dict(mode="shadow", tokens=len(out))
         text = self.proc.decode([t for t in out if t < self.eos], skip_special_tokens=True)
         return text, out, (time.perf_counter() - t0) * 1e3, stop
 

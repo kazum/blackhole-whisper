@@ -4,7 +4,9 @@
 #   <repository>/whisper/tt-metal-sparse), /root/.cache/huggingface = the host's Hugging Face cache.
 # Environment: TT_CONTAINER (default ttw), TT_IMAGE, TT_MEM (default 96g), HF_HOME, TT_BOARD_NAME_FILE (a file
 # mounted read-only over the DMI board name: only for boards on which tt-metal reports "Bus ID ... not found").
-# Installs the Python packages of tools/requirements*.txt into the container (TT_SKIP_PIP=1: not).
+# Installs the Python packages of tools/requirements.txt / requirements-torch.txt into the container's /opt/venv and
+# creates the audio-prep helper's own environment /opt/asr-prep (tools/make_prep_env.sh, requirements-prep.txt; the
+# server's long path and formats libsndfile cannot read need it). TT_SKIP_PIP=1: neither.
 # The container only sleeps; jobs are started in it with dev_batch.sh (device) and cjob.sh (host only).
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 NAME=${TT_CONTAINER:-ttw}
@@ -14,7 +16,7 @@ HF=${HF_HOME:-$HOME/.cache/huggingface}
 [ -d "$TT/models/demos/audio/whisper" ] || { echo "no tt-metal checkout at $TT (docs/SETUP.md, section 2)"; exit 1; }
 [ -e /dev/tenstorrent ] || { echo "/dev/tenstorrent not found: install the driver first (docs/SETUP.md, section 1)"; exit 1; }
 if docker inspect "$NAME" > /dev/null 2>&1; then echo "a container named $NAME exists already"; exit 1; fi
-mkdir -p "$HF"
+mkdir -p "$HF" "$ROOT/whisper/out"     # whisper/out made on the host: jobs in the container run as root, the server log is written by the host
 BOARD=()
 [ -n "$TT_BOARD_NAME_FILE" ] && BOARD=(-v "$TT_BOARD_NAME_FILE":/sys/devices/virtual/dmi/id/board_name:ro)
 docker run -d --name "$NAME" --privileged --network host --memory "${TT_MEM:-96g}" \
@@ -26,5 +28,6 @@ docker run -d --name "$NAME" --privileged --network host --memory "${TT_MEM:-96g
 if [ -z "$TT_SKIP_PIP" ]; then
   docker exec "$NAME" bash -c "uv pip install -q --python /opt/venv/bin/python --index-url https://download.pytorch.org/whl/cpu -r /work/tools/requirements-torch.txt \
     && uv pip install -q --python /opt/venv/bin/python -r /work/tools/requirements.txt" || { echo "installing the Python packages failed (container $NAME is left running)"; exit 1; }
+  docker exec "$NAME" bash /work/tools/make_prep_env.sh || { echo "creating the prep environment /opt/asr-prep failed (container $NAME is left running)"; exit 1; }
 fi
 echo "container $NAME is running; check the card: docker exec $NAME bash -c \"cd /tt && python3 /work/tt_health.py\""

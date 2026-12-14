@@ -1,14 +1,15 @@
 #!/bin/bash
 # serve.sh start|stop|status|run|wait-ready [server options]   -   the transcription server (whisper/serve.py) in the container
 #
-#   tools/serve.sh start [--host 127.0.0.1] [--port 9000] [--language en] [--max-upload-mb 64] [--warmup-audio F] ...
+#   tools/serve.sh start [--host 127.0.0.1] [--port 9000] [--language en] [--default-mode auto] [--max-audio-s 14400] ...
 #       Waits for the device lock (the one tools/dev_batch.sh takes) and holds it for the server's whole life, starts
 #       serve.py inside the container, waits until GET /health says "ok" and prints how long that took. Refuses to
 #       start when a server (or a start waiting for the lock) is already there. Options go to serve.py unchanged;
 #       --host / --port are also used to poll /health. Set ASR_API_KEY in the environment to require a bearer
 #       token (passed to the container by name, never on a command line).
 #   tools/serve.sh stop     SIGTERM to the server INSIDE the container (it finishes the running request and closes
-#                           the device), waits until it is gone and the lock is free, then checks the card's health.
+#                           the device), waits until it is gone and the lock is free, ends a left-over prep helper
+#                           (tt_asr_prep_helper), then checks the card's health.
 #                           A `run` that has no server yet (waiting for docker / the lock / the check) gets SIGTERM.
 #   tools/serve.sh status   process, lock holder and /health.
 #   tools/serve.sh run [server options]   foreground mode for a supervisor (systemd: tools/serve_unit.sh). Refuses
@@ -41,6 +42,9 @@ STOP_WAIT=${TT_SERVE_STOP_WAIT:-120}
 DOCKER_WAIT=${TT_SERVE_DOCKER_WAIT:-300}
 SMI0=$HOME/.tenstorrent-venv/bin/tt-smi; [ -x "$SMI0" ] || SMI0=tt-smi; SMI=${TT_SMI:-$SMI0}
 TAG=tt_asr_serve.pid          # literal; also identifies the host-side lock holder's command line
+# the server's audio-prep helper (prep_helper.py) carries the literal tag tt_asr_prep_helper on its command line; a
+# helper left behind by a killed server is ended by stop / run (it also exits by itself when its stdin closes)
+end_helpers() { docker exec "$C" pkill -TERM -f tt_asr_prep_helper 2>/dev/null && echo "serve.sh: ended a stale prep helper"; true; }
 
 cmd=${1:-}; shift
 host=127.0.0.1; port=9000
@@ -112,7 +116,7 @@ stop)
   if [ -z "$p" ]; then
     h=$(holder_pids)
     if [ -n "$h" ]; then echo "serve.sh: no server process; ending the waiting lock holder(s) $h"; kill $h; sleep 1; fi
-    echo "serve.sh: no server running"; docker exec "$C" bash -c ': > /tmp/tt_asr_serve.pid' 2>/dev/null; exit 0
+    echo "serve.sh: no server running"; docker exec "$C" bash -c ': > /tmp/tt_asr_serve.pid' 2>/dev/null; end_helpers; exit 0
   fi
   t0=$(date +%s.%N)
   docker exec "$C" kill -TERM "$p"
@@ -128,6 +132,7 @@ stop)
   until lock_free; do sleep 0.5; n=$((n + 1)); [ $n -gt 60 ] && { echo "serve.sh: lock still held after the server ended"; break; }; done
   echo "serve.sh: server $p stopped after $(echo "$(date +%s.%N) - $t0" | bc) s; $(grep -E 'INFO (device closed|stopped)' "$LOG" | tail -n 2 | tr '\n' ' ')"
   docker exec "$C" bash -c ': > /tmp/tt_asr_serve.pid'
+  end_helpers
   echo "serve.sh: card health: $(flock -w 600 "$LOCK" docker exec -e HF_HUB_OFFLINE=1 "$C" bash -c "cd /tt && timeout 120 python3 $WORK/tt_health.py 2>&1 | grep -E 'HEALTH|Error|FATAL' | tail -n 1")";;
 status)
   p=$(srv_pid); h=$(holder_pids)
@@ -162,6 +167,7 @@ run)
   p=$(srv_pid)
   if [ -n "$p" ]; then echo "serve.sh run: a server is already running in $C (pid $p); not starting"; exit 1; fi
   if health >/dev/null; then echo "serve.sh run: something already answers on $URL; not starting"; exit 1; fi
+  end_helpers
   # the device lock, held by this process (fd 9) and inherited by the server's docker exec client
   exec 9>>"$LOCK"
   t0=$(date +%s.%N)
@@ -204,6 +210,7 @@ run)
   [ -n "${kp:-}" ] && { kill $kp 2>/dev/null; wait $kp 2>/dev/null; }
   echo "serve.sh run: server exited with status $rc"
   docker exec "$C" bash -c ': > /tmp/tt_asr_serve.pid' 2>/dev/null
+  end_helpers
   exit $rc;;
 wait-ready)
   trap 'echo "serve.sh wait-ready: stop requested"; exit 0' TERM INT

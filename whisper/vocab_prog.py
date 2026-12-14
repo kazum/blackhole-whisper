@@ -20,6 +20,9 @@ the same bytes as in the uniform layout.
     tab = vp.table(e)                              # e: torch [1280, n]; then save the arena image of this table
     vp.run(tab, tok, pos)                          # y (dense, vp.yd) -> tok (uint32 in DRAM), every element of pos + 1
     vp.run(tab, tok, pos, logits=True)             # the same and tab["lg"] = float32 logits in DRAM
+    vp.ts_info(tab, cfg)                           # timestamp mode (sram_whisper.py TS_RULES): once per table
+    vp.run(tab, tok, pos, ts=state)                # Whisper's timestamp rules applied on the card (kernel define VP_TSR,
+                                                   # ts_rules.py, docs/TIMESTAMP_RULES.md); state: uint32 [1, 16] in DRAM
 """
 import math
 import os
@@ -61,6 +64,10 @@ VP_REC = os.environ.get("VP_REC", "1")       # (earlier default: 0)
 # k1 unchanged (ja 142.6 - 143.1, en 176.5 - 176.9) at every pad. With 1152, DL_CFG_PAD 0 .. 1:768 keep k2 free (1:1024
 # waits). Re-measure the window whenever a dl_* / da_* / vp_* kernel changes size.
 VP_CFG_PAD = int(os.environ.get("VP_CFG_PAD", "1088" if os.environ.get("LAUNCH_FIX", "1") != "0" else "0"))
+# VP_TS_CFG_PAD: the same for the timestamp-mode programs (run(ts=)), whose vp_io binaries are bigger: their traces
+# (sram_whisper.py TS_RULES=card) have their own kernel-config ring layout. Default = VP_CFG_PAD. Measured
+# (ja, us per token of the timestamp-mode loop, 2026-12-14): pad 0: 148.8, 832 / 1088 / 1344: 145.3, 1600 / 2112: 148.8.
+VP_TS_CFG_PAD = int(os.environ.get("VP_TS_CFG_PAD", str(VP_CFG_PAD)))
 assert VP_REC in ("0", "1", "2"), VP_REC
 
 
@@ -267,9 +274,41 @@ class VocabProg:
         return dict(n=w.shape[1], n_valid=n_valid, a=a, a_t=a_t, b_t=b_t, s_t=s_t, plan=plan, act=act, kp=kp, wr=wr, wt=wt,
                     ta=ta, tr=tr, wta=wta, pages=pages, lg=lg, w=w if self.keep_w else None, prog={})
 
-    def program(self, tab, tok, pos, logits, hist=None):
+    def col_ranges(self, tab):
+        """Per core of the program (index = the kernels' idx: spare column, then the grid cores that take part): the
+        table columns it scans, [(c0, c1), ...] in scan order (resident part, then streamed part). ts_rules.vp_layout
+        computes the same without a device (ts_test.py shadow checks that they agree)."""
+        a, plan = tab["a"], tab["plan"]
+        gl = list(self.grid.core_list) if self.tail else [p[0] for p in plan]
+        out = [[(i * a * 32, (i + 1) * a * 32)] for i in range(len(self.col.core_list))]
+        res = self.res_of(tab)
+        first = {(p[0].x, p[0].y): (p[1], p[2]) for p in plan}
+        for c in gl:
+            r = []
+            t0, nr = res.get((c.x, c.y), (tab["a_t"], 0))
+            if nr:
+                r.append((t0 * 32, (t0 + nr) * 32))
+            if (c.x, c.y) in first:
+                f, n = first[(c.x, c.y)]
+                r.append((f * 32, (f + n) * 32))
+            out.append(r)
+        return out
+
+    def ts_info(self, tab, cfg):
+        """Timestamp mode for this table: cfg = ts_rules.Cfg (table indices of <|endoftext|>, <|notimestamps|>, <|0.00|>).
+        Stores the kernel's named compile-time args in tab["tsi"]: the class ranges and the cores that can hold
+        timestamp columns [c0, c1) (the collector sums only their records)."""
+        import ts_rules
+        assert cfg.tse <= tab["n_valid"] and cfg.tse < 1 << 16, (cfg.tse, tab["n_valid"])
+        c0, c1 = ts_rules.ts_hull(self.col_ranges(tab), cfg)
+        assert c1 > c0, "no core holds a timestamp column"
+        tab["tsi"] = dict(eos=cfg.eos, nots=cfg.nots, ts0=cfg.ts0, tse=cfg.tse, c0=c0, c1=c1)
+        return tab["tsi"]
+
+    def program(self, tab, tok, pos, logits, hist=None, ts=None):
         """tok: uint32 [1,1] in DRAM (written), pos: int32 [n] in DRAM (every element incremented). hist: uint32 [2, 16]
-        row major in DRAM or None: the token also goes to row (position & 1) (kernel define VP_HIST)."""
+        row major in DRAM or None: the token also goes to row (position & 1) (kernel define VP_HIST). ts: the timestamp
+        rules' state, uint32 [1, 16] in DRAM, or None (kernel define VP_TSR; needs ts_info(tab) first)."""
         dev, col, grid = self.dev, self.col, self.grid
         Y, WR, WS, OUT, TX, RES = range(6)
         a, plan, pages, kp, tail = tab["a"], tab["plan"], tab["pages"], tab["kp"], self.tail
@@ -281,7 +320,7 @@ class VocabProg:
         cn = noc(col.core_list[0])                               # the collector
         allc = _set(cores)
         cbs = [_cb(Y, BF16, 64, KT * 64, allc, tile=(1, 32)), _cb(OUT, F32, 128, 32 * 128, allc, tile=(1, 32)),
-               _cb(TX, U32, 64, 4 * 64, allc), _cb(RES, U32, 64, 256, allc),
+               _cb(TX, U32, 64, 4 * 64, allc), _cb(RES, U32, 64, 256 if ts is None else 512, allc),
                ttnn.cb_descriptor_from_sharded_tensor(WR, tab["wr"])]
         if tail:
             cbs.append(ttnn.cb_descriptor_from_sharded_tensor(WR, tab["wt"]))
@@ -293,21 +332,26 @@ class VocabProg:
         ddef = ([("VP_DEBUG", "1")] if self.debug else []) + ([("VP_LOGITS", "1")] if logits else []) + \
                ([("VP_HIST", "1")] if hist is not None else []) + \
                ([("VP_TOKRD", "1")] if self.tokrd is not None else []) + ([("VP_TOKTS", "1")] if self.tokts else []) + \
-               ([("VP_REC", VP_REC)] if VP_REC != "0" else [])
+               ([("VP_REC", VP_REC)] if VP_REC != "0" else []) + ([("VP_TSR", "1")] if ts is not None else [])
         cfg = ttnn.ComputeConfigDescriptor(math_fidelity=self.fid, math_approx_mode=False, fp32_dest_acc_en=True,
                                            dst_full_sync_en=True)
         named = [("cb_y", Y), ("cb_wr", WR), ("cb_ws", WS), ("cb_out", OUT), ("cb_tx", TX)]
         io_named = [("cb_y", Y), ("cb_out", OUT), ("cb_tx", TX), ("cb_res", RES), ("n_cores", len(cores)),
                     ("y_rep", self.y_rep), ("n_pos", pos.shape[-1]), ("n_valid", tab["n_valid"])]
+        if ts is not None:
+            t = tab["tsi"]
+            io_named += [("ts_eos", t["eos"]), ("ts_nots", t["nots"]), ("ts_ts0", t["ts0"]), ("ts_tse", t["tse"]),
+                         ("ts_c0", t["c0"]), ("ts_c1", t["c1"])]
+        tsx = (ts,) if ts is not None else ()
         io_ct = []
         gen = (self.tokrd,) if self.tokrd is not None else ()
         assert not gen or (len(cores) * 16 + 64 <= self.RING_OFS and self.st.buffer_address() % 16 == 0)
-        for t in (self.yd, tok, pos) + ((tab["lg"],) if logits else ()) + ((hist,) if hist is not None else ()) + gen:
+        for t in (self.yd, tok, pos) + ((tab["lg"],) if logits else ()) + ((hist,) if hist is not None else ()) + gen + tsx:
             io_ct += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         st = self.st.buffer_address()
         tail_args = [self.yd.buffer_address(), tok.buffer_address(), pos.buffer_address()] + \
                     ([tab["lg"].buffer_address()] if logits else []) + ([hist.buffer_address()] if hist is not None else []) + \
-                    [t.buffer_address() for t in gen] + dbg
+                    [t.buffer_address() for t in gen + tsx] + dbg
         io_rt = lambda c, br, nr, bs, ns: (c, [where[(c.x, c.y)], cn.x, cn.y, st, br * 32, nr, bs * 32, ns] + tail_args)
         src = lambda name: f"{HERE}/kernels/{name}.cpp"
         kd = [ttnn.KernelDescriptor(kernel_source=src("vp_compute"), core_ranges=col.cores, compile_time_args=[],
@@ -348,17 +392,20 @@ class VocabProg:
                         named_compile_time_args=[("cb_ws", WS)], defines=[("VP_DEBUG", "1")] if self.debug else [],
                         runtime_args=[(c, [pg, tab["act"], KT // kp, kp * n, pages.buffer_address()] + dbg) for c, _, n, pg in sgrp],
                         config=_dm(p)))
-        if VP_CFG_PAD:
+        pad = VP_CFG_PAD if ts is None else VP_TS_CFG_PAD
+        if pad:
             for k in kd:
                 if k.kernel_source.endswith("/vp_compute.cpp"):
-                    k.common_runtime_args = [0] * (VP_CFG_PAD // 4)
+                    k.common_runtime_args = [0] * (pad // 4)
         return ttnn.ProgramDescriptor(kernels=kd, semaphores=[], cbs=cbs)
 
     # ---- per token
-    def run(self, tab, tok, pos, logits=False, hist=None):
+    def run(self, tab, tok, pos, logits=False, hist=None, ts=None):
         key = (tok.buffer_address(), pos.buffer_address(), bool(logits), None if hist is None else hist.buffer_address())
+        if ts is not None:                                       # (timestamp mode: its own programs)
+            key += (ts.buffer_address(),)
         if key not in tab["prog"]:
-            tab["prog"][key] = self.program(tab, tok, pos, bool(logits), hist)
+            tab["prog"][key] = self.program(tab, tok, pos, bool(logits), hist, ts)
         ttnn.generic_op([self.yd, self.st, tab["lg"] if logits else tok], tab["prog"][key])
 
     # ---- debug

@@ -83,6 +83,7 @@ Entry points built on the pipeline:
 - `whisper/tt_health.py` — Is the card usable? Opens the device, runs one small matmul on it and compares with the host. A few seconds.
 - `whisper/feat_check.py` — feat_fast.FastLogMel vs the HF WhisperProcessor on every clip of both evaluation sets (host only, no device).
 - `whisper/attn_stats.py` — Host only (no device): the encoder self-attention of the float model on real clips.
+- `whisper/tools/av_encode.py` — av_encode.py IN OUT CONTAINER CODEC [BITRATE]   re-encode audio with PyAV (prep environment: /opt/asr-prep/venv/bin/python):
 - `whisper/tools/cjob.sh` — cjob.sh <seconds> "<command in the container, cwd /tt>"      host-only jobs (NO device) in the container (TT_CONTAINER, default ttw)
 - `whisper/tools/cmp_float.py` — pipeline transcripts (ids) of a run vs the float model's greedy ids of the nll cache (first clips of the test sets)
 - `whisper/tools/cmp_float2.py` — -
@@ -93,6 +94,7 @@ Entry points built on the pipeline:
 - `whisper/tools/final_g.sh` — encoder variant $1 (file tag $2, sources $3) against the six-set run $4 (same ids expected); stress; timing against
 - `whisper/tools/hang_guard.sh` — Test helper (host side): run a device command that may hang while holding the device lock; on a timeout reset
 - `whisper/tools/make_container.sh` — make_container.sh [tt-metal checkout]     create and start the container every script here assumes (docs/SETUP.md)
+- `whisper/tools/make_prep_env.sh` — make_prep_env.sh [prefix]     run INSIDE the container: creates the audio-prep helper's Python environment
 - `whisper/tools/med.py` — -
 - `whisper/tools/nll_ana.py` — per-clip view of an enc_nll result file: how the KL is distributed over clips, robust comparisons
 - `whisper/tools/serve_unit.sh` — serve_unit.sh [--system]   prints a systemd unit file for the transcription server (tools/serve.sh run) to stdout.
@@ -108,7 +110,7 @@ Entry points built on the pipeline:
 - `whisper/tools/trace_ring_sim/sta.py` — A Python port of the trace allocator of tt-metal (https://github.com/tenstorrent/tt-metal, commit 81a4413):
 - `whisper/tools/trace_ring_sim/two.py` — -
 - `whisper/tools/val6_env.sh` — accuracy runs on the six FLEURS sets (test / validation / train, ja and en) with environment settings for the run;
-- `whisper/tools/validate.sh` — validate.sh [stress] [sets] [six]      the checks every change of this project had to pass, on this tree (/work)
+- `whisper/tools/validate.sh` — validate.sh [stress] [sets] [ts] [six]  the checks every change of this project had to pass, on this tree (/work)
 - `whisper/tools/validate_inner.sh` — validate_inner.sh <part>     runs inside the container (started by validate.sh through dev_batch.sh)
 - `whisper/wt/ev/ana.py` — Held-out evaluation of one clip set: error rates (normalisation of /work/eval_sets.py), paired differences against
 - `whisper/wt/ev/ana_all500.sh` — keep_en_script vs keep_en_100 on all clips of each held-out set (no float32 reference needed)
@@ -157,6 +159,7 @@ Entry points built on the pipeline:
 - `whisper/sram_layer_test.py` — One SRAM-resident decoder layer on real weights: agreement with PyTorch at every position, then time per token.
 - `whisper/stock_decoder_test.py` — Baseline for sram_decoder_test.py: tt-metal's own 4 decoder layers + final norm + LM head on the same reference.
 - `whisper/stock_layer_test.py` — Baseline for sram_layer_test.py: tt-metal's own Whisper decoder layer on the same reference inputs.
+- `whisper/ts_test.py` — Device tests of the timestamp rules on the card (TS_RULES=card, docs/TIMESTAMP_RULES.md). In the container:
 - `whisper/vdram_test.py` — Vocabulary table entirely in DRAM (decoder option vocab=dram) vs the current SRAM / hot+cold table.
 - `whisper/vp_test.py` — The vocabulary program alone (vocab_prog.py): correctness against float64 on the stored operands, and time.
 
@@ -166,6 +169,7 @@ Main tree (`whisper/*.py` not listed above):
 
 - `whisper/bcast_probe.py` — Probe: broadcast in a rectangle of cores with NoC multicast + tag words (kernels/bcast_probe.cpp).
 - `whisper/cold_probe.py` — Cold part of a split vocabulary table: stock matmul over an 8-bit table in DRAM on the final hidden vector, with
+- `whisper/decode_fast.py` — Fast decoding to float32 mono 16 kHz with the samples of the helper's PyAV path (prep_helper.py Job._decode:
 - `whisper/dram_probe.py` — How fast can worker cores read from DRAM? (kernels/dram_probe.cpp)
 - `whisper/dstep_probe.py` — What one step of the decoder's matmuls costs (kernels/dstep_compute.cpp): a 1x32 slice of x times one 8-bit
 - `whisper/e7_probe.py` — e7 probe (step 1): what sets the attention program's end? The attention program (enc_sdpa.SdpaK, with the weight
@@ -214,11 +218,15 @@ Main tree (`whisper/*.py` not listed above):
 - `whisper/ln_fold_study.py` — Host-only study (no device): what does folding the encoder layer norms into the weights of the next matmul cost?
 - `whisper/ln_fuse_probe.py` — Layer norm fused into the gather matmul (kernels/gmm_ln_compute.cpp): one ring of 20 cores, checked against torch
 - `whisper/ln_sweep.py` — Layer norm / add on the 1500x1280 residual stream: interleaved L1 vs sharded layouts (random data).
+- `whisper/longform.py` — Long audio: the device-independent part of the server's long path (no ttnn, no torch).
+- `whisper/mk_longtest.py` — Long test audio from the clips of a public set (FLEURS or a held-out set of wt/ho/), deterministic:
 - `whisper/mm_sweep.py` — Matmul program-config sweep for the 4 encoder matmul shapes (random data, activations L1 interleaved, weights
 - `whisper/noc_rate_probe.py` — Probe: what the NIUs and the NoC links of the 10 x 10 grid carry (kernels/noc_rate.cpp).
 - `whisper/outg_probe.py` — Probe: is a write's source still being read out of L1 when noc_async_writes_flushed() returns? (kernels/outg_probe.cpp;
 - `whisper/pack8_study.py` — Host only: how the packer turns float32 DEST values into 8-bit block floats (data: gelu_probe.py out8).
 - `whisper/pipe_probe.py` — Device time of the parts of EncPipe's trace, and of K/V-preparation variants (bit-identity against kv v1).
+- `whisper/prep_client.py` — Server side of the audio-prep helper (prep_helper.py): starts it, sends jobs, dispatches its events (stdlib only).
+- `whisper/prep_helper.py` — Audio-prep helper of serve.py: decoding, gain normalisation and Silero VAD for the long path, in its own process and
 - `whisper/prim_probe.py` — Probe of the building blocks of the merged decoder-layer program (kernels/prim_compute.cpp).
 - `whisper/pv3_probe.py` — p @ V + sum as one matmul with three output columns over a nine-plane in1 layout (kernels/pv3_probe.cpp).
 - `whisper/reload_probe.py` — Device time of the two parts of the `reload` stage: the arena restore and the cross K/V copies.
@@ -229,6 +237,7 @@ Main tree (`whisper/*.py` not listed above):
 - `whisper/sdpa_probe.py` — Probe: one core's share of the encoder self-attention as our own compute kernel (compute only, operands resident).
 - `whisper/sdpa_ttm_err.py` — tt-metal's attention program on the cached q, k, v of one layer (attn_stats.py), the error measures of sdpa_probe.py.
 - `whisper/sock_probe.py` — Probe: ways to get two words per trace replay from the device to the host.
+- `whisper/split_model.py` — split_model.py [OUT_DIR]   split faster-whisper's Silero VAD v6 (silero_vad_v6.onnx from the installed package) into
 - `whisper/sram_layer_debug.py` — Where inside the SRAM layer does the error against PyTorch come from? Compares device intermediates of one layer
 - `whisper/stamp_probe.py` — Probe: dispatcher time stamps around trace replays. Needs the instrumented runtime copy (patch
 - `whisper/stream_q_study.py` — Host only: what storing the encoder's residual stream as bfloat16 costs, relative to what a layer adds to it.
@@ -238,8 +247,11 @@ Main tree (`whisper/*.py` not listed above):
 - `whisper/tokrd_tail.py` — Probe: wall-clock time from the card producing the end-of-text token to the host (a) seeing it in the loop and
 - `whisper/tq_study.py` — Host-only numerical study (float PyTorch Whisper large-v3-turbo, CPU): low-bit quantization of
 - `whisper/trunc_ref.py` — Host only (PyTorch fp32): how much does running the encoder on the first N frames (instead of the 30-s padded 1500)
+- `whisper/ts_offline.py` — Offline validation of the timestamp rules' integer model (ts_rules.py, docs/TIMESTAMP_RULES.md); no device.
+- `whisper/ts_rules.py` — Whisper's timestamp rules on the card: reference, state transition and a bit-true integer model of the kernels.
 - `whisper/tt_whisper.py` — Whisper latency on the Blackhole card using tt-metal's whisper demo pipeline.
 - `whisper/tt_whisper_probe.py` — Whisper turbo on Blackhole: (1) batch 1 vs 2 scaling, (2) per-op time breakdown of encoder and decoder.
+- `whisper/vad_exact.py` — Exact parallel Silero VAD (faster-whisper 1.2.1's silero_vad_v6.onnx split by split_model.py).
 - `whisper/vdram_cmp.py` — Compare the teacher-forced logits saved by two vdram_test.py runs (matched by token id).
 - `whisper/vdram_l1_probe.py` — How the L1 of rows 8-9 can be given to something else when the vocabulary table is in DRAM (no decoder needed).
 - `whisper/vocab_alarm.py` — Can an alarm computed from the hot logits alone predict that a cold column wins the table argmax?

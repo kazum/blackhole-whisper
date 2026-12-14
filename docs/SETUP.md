@@ -12,13 +12,14 @@ Everything was developed and measured on one machine. Other configurations may w
 | container image | `ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64@sha256:a74c7182ad1bbe665fbc4a8e0327cab10c300a72a8a16880ae57797c7d86f7a1` (pulled as `:latest-rc` on 2026-12-11) |
 | ttnn in the image | `0.1.dev1+g81a4413`, i.e. tt-metal commit `81a44138081ce3bc54697e48250bc1b721397bd9` |
 | Python packages added to the image's environment | torch 2.14.1 (CPU), transformers 5.20.2, soundfile, soxr, librosa, aiohttp, jiwer, pyarrow, datasets and their dependencies: 79 pinned packages in `whisper/tools/requirements*.txt` (Python 3.10, numpy 1.26.4 and ttnn come with the image) |
+| audio-prep environment (server's long path) | `/opt/asr-prep` in the container: CPython 3.12.14 installed by `uv`, with faster-whisper 1.2.1 (its Silero VAD v6 model and VAD functions), PyAV 19.0.2, onnxruntime 1.31.0, numpy 2.5.4, onnx 1.23.2 and their dependencies: 25 pinned packages in `whisper/tools/requirements-prep.txt` |
 | host tools | `tt-smi` (from `tt-installer`), used by the job wrapper to reset the card after a hang; `docker`, and the usual command-line tools the scripts call on the host: `flock`, `timeout`, `awk`, `sed`, `date`, `bc`, `curl`, `pgrep`, `setsid`, `nohup` (`serve.sh`), `systemctl` and `loginctl` (the optional systemd unit) |
 
 The kernels use tt-metal internals (LLK calls, the layout of L1, the dispatch of traces) as they are at that
 commit. **A different tt-metal commit will very likely not work unchanged.** If the image digest above is no longer
 available, build tt-metal at that commit and use its wheel in an equivalent environment.
 
-The repository is mounted into the container; the only thing installed there is the pinned package list above.
+The repository is mounted into the container; the only things installed there are the pinned package lists above.
 
 ## 1. Card and driver
 
@@ -62,13 +63,31 @@ cd ../..
 
 ```bash
 bash whisper/tools/make_container.sh            # creates and starts the container "ttw", installs the Python packages
-docker exec ttw bash -c "cd /tt && python3 /work/tt_health.py"     # prints HEALTH OK
+docker exec ttw bash -c "cd /tt && python3 /work/tt_health.py"     # prints HEALTH OK (only while no job or server uses the card)
 ```
 
 `make_container.sh` runs the image with `--privileged --network host`, the card (`/dev/tenstorrent`), the huge
-pages, and the mounts below, which every script in the repository assumes; then it installs the packages of
-`whisper/tools/requirements-torch.txt` (from download.pytorch.org) and `requirements.txt` (from PyPI) with `uv`
-into the container's environment (about a minute; `TT_SKIP_PIP=1` skips it):
+pages, and the mounts below, which every script in the repository assumes. Then (network access needed; a few
+minutes; `TT_SKIP_PIP=1` skips both steps):
+
+1. it installs the packages of `whisper/tools/requirements-torch.txt` (from download.pytorch.org) and
+   `requirements.txt` (from PyPI) with `uv` into the image's environment `/opt/venv`;
+2. it runs `whisper/tools/make_prep_env.sh`, which creates the audio-prep environment `/opt/asr-prep` for the API
+   server's long path and for audio formats libsndfile cannot read: `uv` downloads CPython 3.12.14 into
+   `/opt/asr-prep/python`, makes the virtual environment `/opt/asr-prep/venv` with the packages of
+   `requirements-prep.txt`, and builds the split Silero VAD model into `/opt/asr-prep/venv/share/silero_split` from
+   the model file inside the installed faster-whisper package (`whisper/split_model.py`; it checks that the two parts
+   give the full model's output bit for bit and prints `split self-test: 6000 windows bit-identical to the full model`). It ends
+   with `prep env ok: av 19.0.2 onnxruntime 1.31.0 numpy 2.5.4 onnx 1.23.2`; `/opt/venv` is not touched. uv's note
+   that `/opt/asr-prep/bin` is not on the PATH needs no action (the scripts call that Python by its full path).
+
+`make_container.sh` ends with `container ttw is running; check the card: ...`.
+
+For a container made earlier without it, run `docker exec ttw bash /work/tools/make_prep_env.sh` once (an existing
+environment without the split model gets the packages of the list and the split; one that has the split is left as
+it is). Neither the pipeline nor `tools/validate.sh` needs it.
+
+The mounts:
 
 | in the container | on the host |
 |---|---|

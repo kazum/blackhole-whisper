@@ -2,7 +2,8 @@
 
   python3 serve_test.py ident  [--conc 8] [--limit N] [--out rows.jsonl]   FLEURS ja + en alternating, verbose_json,
                                ids against the references (g28), client vs server latency, first request per bucket
-  python3 serve_test.py robust                                  bad inputs; after each, a good request must still match
+  python3 serve_test.py robust [--upload-limit-mb 2048] [--max-audio-s 14400]   bad inputs, routing (mode), formats,
+                               long-path edge cases; after each, a good request must still match
   python3 serve_test.py auth --key K                            (server started with ASR_API_KEY=K)
   python3 serve_test.py burst --n 40 --conc 8 [--lang ja]       many requests at once (used around SIGTERM)
   common: --url http://127.0.0.1:9000  --key K (bearer token sent with every request)
@@ -11,6 +12,7 @@ import argparse, http.client, io, json, os, socket, sys, threading, time, urllib
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+PREP_PY = "/opt/asr-prep/venv/bin/python"
 REF = {"ja": f"{HERE}/cer_debug/g28_ja.jsonl", "en": f"{HERE}/cer_debug/g28_en.jsonl"}
 CLIPS = {"ja": f"{HERE}/fleurs_ja", "en": f"{HERE}/fleurs_en"}
 
@@ -171,6 +173,50 @@ def wav_bytes(x, sr, fmt="WAV", subtype=None):
     return b.getvalue()
 
 
+def srt_ok(d, vtt):
+    """well-formed SRT / WebVTT: cues of (number,) time line, text, blank line; times increasing within a cue."""
+    import re
+    t = d.decode("utf-8", "replace")
+    lines = t.split("\n")
+    if vtt:
+        if lines[:2] != ["WEBVTT", ""]:
+            return False
+        lines = lines[2:]
+    sep = "." if vtt else ","
+    pat = re.compile(rf"^(\d\d):(\d\d):(\d\d){re.escape(sep)}(\d\d\d) --> (\d\d):(\d\d):(\d\d){re.escape(sep)}(\d\d\d)$")
+    k, n = 0, 0
+    while k < len(lines) and lines[k] != "":
+        if not vtt:
+            if lines[k] != str(n + 1):
+                return False
+            k += 1
+        m = pat.match(lines[k]) if k < len(lines) else None
+        if not m:
+            return False
+        g = list(map(int, m.groups()))
+        if (g[0] * 3600 + g[1] * 60 + g[2]) * 1000 + g[3] > (g[4] * 3600 + g[5] * 60 + g[6]) * 1000 + g[7]:
+            return False
+        k += 1
+        if k >= len(lines) or not lines[k].strip():
+            return False
+        k += 1
+        if k >= len(lines) or lines[k] != "":
+            return False
+        k += 1
+        n += 1
+    return n > 0 and all(l == "" for l in lines[k:])
+
+
+def encode_av(x, sr, container, codec):
+    """float32 mono -> bytes in a container libsndfile cannot read (PyAV in the prep environment, by subprocess)."""
+    import subprocess, tempfile
+    with tempfile.TemporaryDirectory() as td:
+        src, dst = os.path.join(td, "in.wav"), os.path.join(td, "out.m4a")
+        open(src, "wb").write(wav_bytes(x, sr, subtype="PCM_16"))
+        subprocess.run([PREP_PY, "-I", os.path.join(HERE, "tools", "av_encode.py"), src, dst, container, codec], check=True)
+        return open(dst, "rb").read()
+
+
 def robust(a):
     import soundfile as sf, soxr
     refs = load_refs()
@@ -202,8 +248,16 @@ def robust(a):
     case("empty file", 400, *c.transcribe(b"", "ja")[:2], 0)
     case("missing file", 400, *c.transcribe(None, "ja")[:2], 0)
     case("language fr", 400, *c.transcribe(good, "fr")[:2], 0)
-    case("response_format srt", 400, *c.transcribe(good, "ja", fmt="srt")[:2], 0)
-    case("response_format vtt", 400, *c.transcribe(good, "ja", fmt="vtt")[:2], 0)
+    s, d, ms, ct = c.transcribe(good, "ja", fmt="srt")
+    case(f"response_format srt, utterance path ({ct}; {srt_ok(d, False)})", 200, s, b"{}" if srt_ok(d, False) else b"bad", ms)
+    s, d, ms, ct = c.transcribe(good, "ja", fmt="vtt")
+    case(f"response_format vtt, utterance path ({ct}; {srt_ok(d, True)})", 200, s, b"{}" if srt_ok(d, True) else b"bad", ms)
+    case("response_format xml", 400, *c.transcribe(good, "ja", fmt="xml")[:2], 0)
+    case("mode bogus", 400, *c.transcribe(good, "ja", extra=[("mode", "bogus")])[:2], 0)
+    case("condition_on_previous_text=true", 400, *c.transcribe(good, "ja", extra=[("condition_on_previous_text", "true")])[:2], 0)
+    case("vad_threshold 1.5", 400, *c.transcribe(good, "ja", extra=[("vad_threshold", "1.5")])[:2], 0)
+    s, d, ms, _ = c.transcribe(good, "ja", extra=[("timestamp_granularities[]", "segment"), ("batch_size", "8"), ("beam_size", "5")])
+    case("timestamp_granularities segment + batch_size / beam_size (accepted, ignored)", 200, s, d, ms)
     case("timestamp_granularities", 400, *c.transcribe(good, "ja", extra=[("timestamp_granularities[]", "word")])[:2], 0)
     case("prompt", 400, *c.transcribe(good, "ja", extra=[("prompt", "hello")])[:2], 0)
     case("temperature 0.5", 400, *c.transcribe(good, "ja", extra=[("temperature", "0.5")])[:2], 0)
@@ -214,7 +268,49 @@ def robust(a):
     case("text format", 200, s, b"{}", ms)
     s, d, ms, ct = c.transcribe(good, None, fmt="json")
     case("no language (server default)", 200, s, d, ms)
-    case("31 s audio", 413, *c.transcribe(wav_bytes(long31, 16000), "ja")[:3])
+    case("31 s audio, mode=utterance", 413, *c.transcribe(wav_bytes(long31, 16000), "ja", extra=[("mode", "utterance")])[:3])
+    s, d, ms, _ = c.transcribe(wav_bytes(long31, 16000), "ja")
+    j = json.loads(d) if s == 200 else {}
+    case(f"31 s audio, mode=auto -> long path ({j.get('server', {}).get('path')}, {len(j.get('segments', []))} segments, "
+         f"{j.get('server', {}).get('windows')} windows)", 200, s, b"{}" if j.get("server", {}).get("path") == "long" else b"bad", ms)
+    for fmt in ("srt", "vtt"):
+        s, d, ms, ct = c.transcribe(wav_bytes(long31, 16000), "ja", fmt=fmt)
+        ok = srt_ok(d, fmt == "vtt")
+        print(f"ROBUST long path {fmt} ({ct}): {d[:120]!r}", flush=True)
+        case(f"31 s audio as {fmt}: well-formed {ok}", 200, s, b"{}" if ok else b"bad", ms)
+    # long-path recovery (gap_fill; server default --gap-fill on)
+    case("gap_fill bogus", 400, *c.transcribe(wav_bytes(long31, 16000), "ja", extra=[("gap_fill", "bogus")])[:3])
+    for gf, want in ((None, ["fill", "level", "phrase", "pre", "sparse"]), ("false", []), ("true", ["fill", "level", "phrase", "pre", "sparse"]),
+                     ("level,fill", ["fill", "level"])):
+        s, d, ms, _ = c.transcribe(wav_bytes(long31, 16000), "ja", extra=[("gap_fill", gf)] if gf else [])
+        rc = json.loads(d).get("server", {}).get("recover", {}) if s == 200 else {}
+        case(f"31 s audio, gap_fill={gf} -> recover parts {rc.get('parts')} not applied {rc.get('not_applied')} "
+             f"extra windows {rc.get('extra_windows')}", 200, s, b"{}" if rc.get("parts") == want else b"bad", ms)
+    s, d, ms, _ = c.transcribe(good, "ja", extra=[("mode", "long")])
+    j = json.loads(d) if s == 200 else {}
+    case(f"short clip, mode=long ({j.get('server', {}).get('path')}, segments {[(x['start'], x['end']) for x in j.get('segments', [])]})",
+         200, s, b"{}" if j.get("server", {}).get("path") == "long" else b"bad", ms)
+    s, d, ms, _ = c.transcribe(wav_bytes(np.zeros(60 * 16000, np.float32), 16000, subtype="PCM_16"), "ja")
+    j = json.loads(d) if s == 200 else {}
+    case(f"silence 60 s -> long path, empty text ({j.get('text')!r}, regions {j.get('server', {}).get('vad', {}).get('regions')})",
+         200, s, b"{}" if s == 200 and j.get("text") == "" else b"bad", ms)
+    s, d, ms, _ = c.transcribe(wav_bytes(np.zeros(60 * 16000, np.float32), 16000, subtype="PCM_16"), "ja", extra=[("vad_filter", "false")])
+    j = json.loads(d) if s == 200 else {}
+    print(f"ROBUST silence 60 s, vad_filter=false: status {s}, text {j.get('text', '')[:80]!r} (no VAD: the model may write text)", flush=True)
+    over = int(a.max_audio_s) + 2
+    big_wav = wav_bytes(np.zeros(over * 8000, np.int16), 8000, subtype="PCM_16")
+    case(f"audio of {over} s (over --max-audio-s)", 413, *c.transcribe(big_wav, "ja")[:3])
+    del big_wav
+    for name, cont, codec, rate in (("M4A (AAC) 3 s", "ipod", "aac", 16000), ("M4A (AAC) 40 s", "ipod", "aac", 16000)):
+        n = 3 if "3 s" in name else 40
+        xx = np.concatenate([x] * (n // max(1, len(x) // 16000) + 1))[:n * 16000]
+        data = encode_av(xx, 16000, cont, codec)
+        s, d, ms, _ = c.transcribe(data, "ja")
+        j = json.loads(d) if s == 200 else {}
+        case(f"{name} (libsndfile cannot read it: prep helper) -> path {j.get('server', {}).get('path', 'utterance')} "
+             f"duration {j.get('duration')}", 200, s, d, ms)
+    s, d, ms, _ = c.transcribe(encode_av(x, 16000, "ipod", "aac"), "ja", extra=[("mode", "utterance")])
+    case("M4A short, mode=utterance", 200, s, d, ms)
     s, d, ms, _ = c.transcribe(wav_bytes(long31[:30 * 16000], 16000), "ja")
     case(f"30.0 s audio (fe_frames {json.loads(d)['server']['fe_frames'] if s == 200 else '-'})", 200, s, d, ms)
     case("0.05 s audio", 400, *c.transcribe(wav_bytes(x[:800], 16000), "ja")[:3])
@@ -247,14 +343,15 @@ def robust(a):
     s, d, ms, _ = c.req("POST", "/v1/audio/transcriptions", b"abc", "application/json")
     case("not multipart", 400, s, d, ms)
     # oversized upload: by Content-Length, and chunked (no length)
-    big = os.urandom(65 * 1024 * 1024)
+    big = bytes((int(a.upload_limit_mb) + 1) * 1024 * 1024)
     t = time.perf_counter()
     try:
         s, d, ms, _ = c.transcribe(big, "ja")
     except Exception as e:  # noqa  (the server may answer and close while we still send)
         s, d, ms = f"client error {type(e).__name__}", b"{}", (time.perf_counter() - t) * 1e3
-    case("65 MB upload (Content-Length)", (413, "client error BrokenPipeError", "client error ConnectionResetError"), s, d, ms)
+    case(f"{len(big) >> 20} MB upload (Content-Length)", (413, "client error BrokenPipeError", "client error ConnectionResetError"), s, d, ms)
     ct, body = multipart([("language", "ja")], [("file", "big.wav", big)])
+    del big
     cc = http.client.HTTPConnection(c.host, c.port, timeout=60)
     t = time.perf_counter()
     try:
@@ -264,7 +361,7 @@ def robust(a):
     except Exception as e:  # noqa  (the server may close while we still send)
         s, d = f"client error {type(e).__name__}", b"{}"
     cc.close()
-    case("65 MB upload (chunked)", (413, "client error BrokenPipeError", "client error ConnectionResetError"), s, d, (time.perf_counter() - t) * 1e3)
+    case("upload over the limit (chunked)", (413, "client error BrokenPipeError", "client error ConnectionResetError"), s, d, (time.perf_counter() - t) * 1e3)
     # client that disconnects mid-upload
     for cut in (1000, 200000):
         sk = socket.create_connection((c.host, c.port))
@@ -345,5 +442,7 @@ if __name__ == "__main__":
     ap.add_argument("--out")
     ap.add_argument("--n", type=int, default=40)
     ap.add_argument("--lang", default="ja")
+    ap.add_argument("--upload-limit-mb", type=float, default=2048, help="robust: the server's --max-upload-mb")
+    ap.add_argument("--max-audio-s", type=float, default=14400, help="robust: the server's --max-audio-s")
     a = ap.parse_args()
     sys.exit({"ident": ident, "robust": robust, "auth": auth, "burst": burst}[a.mode](a))

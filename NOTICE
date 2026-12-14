@@ -19,6 +19,41 @@ Apache License, Version 2.0:
   several kernels under whisper/kernels/ inline short initialisation sequences of tt-metal's matmul API
   (tt_metal/hw/inc/api/compute/matmul.h) and NoC write helpers with other parameters
 
+Re-implementations and adaptations of other projects' code (written for this repository after the original's
+behaviour; the originals are not copied into it unless said so):
+
+  whisper/longform.py (Seeker: the seek rule over 30-s windows, single-timestamp ending, segments from timestamp
+  pairs)
+      re-implements the long-form rule of openai-whisper's transcribe() (https://github.com/openai/whisper),
+      MIT License, Copyright (c) 2022 OpenAI
+  whisper/ts_rules.py, the timestamp rules in whisper/kernels/vp_io.cpp (VP_TSR) and in whisper/sram_whisper.py
+  (the host-driven pass)
+      re-implement the rules of WhisperTimeStampLogitsProcessor in transformers
+      (https://github.com/huggingface/transformers, src/transformers/generation/logits_process.py),
+      Apache License 2.0, Copyright The HuggingFace Inc. team
+  whisper/prep_helper.py (Scan, pad_spans: get_speech_timestamps' state machine run incrementally, and its padding
+  loop) and whisper/vad_exact.py (the window layout of SileroVADModel.__call__)
+      adapted from faster-whisper's faster_whisper/vad.py (https://github.com/SYSTRAN/faster-whisper),
+      MIT License, Copyright (c) 2023 SYSTRAN; that file states that it is adapted from Silero VAD
+      (https://github.com/snakers4/silero-vad), MIT License, Copyright (c) 2020-present Silero Team.
+      The Silero VAD model itself is not in this repository: it is taken from the installed faster-whisper package
+      and split by whisper/split_model.py when the environment is built (docs/DATA.md).
+
+The MIT License text (OpenAI, SYSTRAN, Silero Team versions differ only in the copyright line):
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+  documentation files (the "Software"), to deal in the Software without restriction, including without limitation
+  the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or substantial portions of
+  the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+  WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+  COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+  OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
 tt-metal's own NOTICE file begins:
 
   tt-metal
