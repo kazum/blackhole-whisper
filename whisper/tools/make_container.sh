@@ -8,6 +8,9 @@
 # creates the audio-prep helper's own environment /opt/asr-prep (tools/make_prep_env.sh, requirements-prep.txt; the
 # server's long path and formats libsndfile cannot read need it). TT_SKIP_PIP=1: neither.
 # The container only sleeps; jobs are started in it with dev_batch.sh (device) and cjob.sh (host only).
+# --memory-swap = --memory: a job that runs away is killed at the limit instead of filling the host's swap first.
+# --init: PID 1 is docker's init, which reaps processes whose parent has gone (a helper's decoder processes, a job
+# cut off by its time-out); without it every such process stays in the container as a zombie until it is restarted.
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 NAME=${TT_CONTAINER:-ttw}
 IMAGE=${TT_IMAGE:-ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64@sha256:a74c7182ad1bbe665fbc4a8e0327cab10c300a72a8a16880ae57797c7d86f7a1}
@@ -19,7 +22,7 @@ if docker inspect "$NAME" > /dev/null 2>&1; then echo "a container named $NAME e
 mkdir -p "$HF" "$ROOT/whisper/out"     # whisper/out made on the host: jobs in the container run as root, the server log is written by the host
 BOARD=()
 [ -n "$TT_BOARD_NAME_FILE" ] && BOARD=(-v "$TT_BOARD_NAME_FILE":/sys/devices/virtual/dmi/id/board_name:ro)
-docker run -d --name "$NAME" --privileged --network host --memory "${TT_MEM:-96g}" \
+docker run -d --init --name "$NAME" --privileged --network host --memory "${TT_MEM:-96g}" --memory-swap "${TT_MEM:-96g}" \
   --device /dev/tenstorrent:/dev/tenstorrent -v /dev/hugepages-1G:/dev/hugepages-1G \
   -v "$ROOT":/bench -v "$ROOT/whisper":/work -v "$TT":/tt -v "$HF":/root/.cache/huggingface "${BOARD[@]}" \
   -e PYTHONPATH=/tt --entrypoint /bin/bash "$IMAGE" -c "sleep infinity" || exit 1

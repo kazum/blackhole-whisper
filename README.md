@@ -52,19 +52,22 @@ What these numbers are and are not:
 
 ## Long audio
 
-Through the API server (`mode=auto` for anything over 30 s; [docs/SERVER.md](docs/SERVER.md)), loopback, one card:
+Through the API server (`mode=auto` for anything over 30 s; [docs/SERVER.md](docs/SERVER.md)), loopback, one card,
+client time including the upload, recovery on:
 
 | | |
 |---|---|
-| a 60-minute Japanese recording (not distributed), 16 kHz WAV | 4.69 - 4.73 s with recovery on (about 765x real time), 4.36 - 4.37 s with it off; 204 / 195 windows |
-| where the time goes (recovery on) | upload 0.15 s; first window on the card after 0.26 - 0.29 s; decoding done after 0.35 - 0.38 s, VAD done after 1.28 - 1.31 s (7.3 CPU s); the device worker was busy 4.27 s (about 21 ms per 30-s window: encoder, timestamp pass, and the host's features and window preparation between windows) and waited for the helper 0.07 - 0.09 s |
-| the same recording as FLAC / MP3 / M4A (16 kHz) | 4.45 - 4.65 s |
-| as MP3 / M4A, 44.1 / 48 kHz stereo | 4.66 - 4.86 s |
-| short requests during a 60-minute job | median 20.1 / 21.6 ms (en / ja), p95 49 / 50 ms, max 70 / 58 ms; the long job then takes 7.7 s |
+| a 15.8-minute English test file built from FLEURS clips (below) | 1.14 s as float32 WAV, 1.18 s as Ogg Opus 32 kbit/s; card busy 1.0 s for 56 windows |
+| a 74-minute Japanese test file (not distributed: a 60-minute recording followed by the first 14 minutes of the FLEURS-built Japanese test file), Ogg Opus 32 kbit/s mono, 16 MB | 5.55 s (about 800x real time), the same whether sent unpaced, at 117 MB/s or at 11.7 MB/s; 5.41 s as 16 kHz WAV |
+| where the time goes (74-minute Opus file) | first window on the card after 0.12 - 0.13 s; VAD done after 1.72 - 1.84 s; the device worker was busy about 5.2 - 5.3 s (about 20 ms per 30-s window: encoder, timestamp pass, and the host's features and window preparation between windows) and waited for the helper 0.14 - 0.16 s |
+| a 60-minute Japanese recording (not distributed), 16 kHz WAV, 115 MB | 4.52 s unpaced, 4.55 s at 117 MB/s (about 1 GbE), 10.05 s at 11.7 MB/s (about 100 Mbit/s): processing runs while the upload arrives |
+| short requests during back-to-back 74-minute jobs | median 38 - 40 / 40 - 42 ms (en / ja), p95 51 / 52 - 54 ms (measured before the last two changes of the server; not repeated since) |
 | timestamp-mode decoding on the card, per token | 209.2 us (en) / 142.7 us (ja), against 202.1 / 139.5 us for the default loop (both: slope of a fit of pass time over tokens, all test clips; host-driven: 1345 / 621 us) |
 
-Input: anything FFmpeg reads (WAV, FLAC, MP3, M4A / AAC, OGG, WebM, ...), up to 4 hours by default. Output: `json`,
-`text`, `verbose_json` (segments with times and token ids, timing breakdown), `srt`, `vtt`.
+Input: anything FFmpeg reads (WAV, FLAC, MP3, M4A / AAC, OGG, WebM, ...), up to 4 hours by default; PCM WAV and Ogg
+Opus are processed while they arrive, mono Ogg Opus is decoded in parallel pieces whose boundaries are checked
+against each other and against the start of a sequential decode (see "Limits and open items"). Output: `json`, `text`, `verbose_json` (segments with times and token ids, timing breakdown), `srt`, `vtt`;
+segments do not overlap in time (`tidy`, on by default).
 
 Accuracy on 15-minute files built by `whisper/mk_longtest.py` from FLEURS test clips (gaps, four silences of
 20 - 60 s, random gains of 0 .. -20 dB), error / dropped clips:
@@ -74,6 +77,9 @@ Accuracy on 15-minute files built by `whisper/mk_longtest.py` from FLEURS test c
 | English, 70 clips, WER | 4.38 % | 9.08 % / 3 | 4.84 % / 0 |
 | Japanese, 53 clips, CER | 4.59 % | 8.03 % / 1 | 5.20 % / 0 |
 
+The same two files as Ogg Opus 32 kbit/s (`whisper/tools/av_encode.py`), recovery on: 5.23 % (English) and 5.01 %
+(Japanese), no clip dropped.
+
 Fourteen more such files from FLEURS dev / train and five other public corpora, with the commands that build them,
 are in [docs/SERVER.md](docs/SERVER.md#measurements): recovery lowers the error on 13 of the 16 files and raises it
 on 3 (by 0.12 - 0.65 points). On the seven files made after its settings were fixed it lowers the error on 5 and
@@ -81,7 +87,7 @@ raises it on 2; paired clip bootstrap on those seven: -0.67 points for Japanese 
 -1.21 for English (-2.93 .. +0.04, an interval that includes zero).
 
 For orientation: faster-whisper (large-v3-turbo, fp16) on one V100 GPU behind an HTTP service took 24 - 26 s for
-the same 60-minute file in its fastest settings (beam 5 sequential, or beam 1 batched), 49 - 53 s with beam 1
+the 60-minute file in its fastest settings (beam 5 sequential, or beam 1 batched), 49 - 53 s with beam 1
 sequential and 87 s with word timestamps (a different engine of that service). These are server-side processing times with different decoder settings,
 not the same work.
 
@@ -90,10 +96,12 @@ To try it (after the quick start below, with the server running):
 ```bash
 mkdir -p whisper/out
 bash whisper/tools/cjob.sh 300 "python3 /work/mk_longtest.py en /work/fleurs_en /work/out/lt_en15m.wav /work/out/lt_en15m.json"
-curl http://127.0.0.1:9000/v1/audio/transcriptions -F file=@whisper/out/lt_en15m.wav -F language=en -F response_format=srt
+curl http://127.0.0.1:9000/v1/audio/transcriptions -F language=en -F response_format=srt -F file=@whisper/out/lt_en15m.wav
 ```
 
-Japanese: `ja` and `/work/fleurs_ja` for `mk_longtest.py`, `-F language=ja` for the request.
+Japanese: `ja` and `/work/fleurs_ja` for `mk_longtest.py`, `-F language=ja` for the request. Send the form fields
+before the file, as here: a field that comes after the file and differs from the server's default makes the server
+redo the work it started during the upload.
 
 ## How it works, in short
 
@@ -137,8 +145,8 @@ a language consists of:
   Japanese text), `vocab_count.py` (one text corpus per language), `vocab_plan.py` and, for the English list,
   `whisper/wt/ev/keep_rule.py` ([docs/DATA.md](docs/DATA.md));
 - its entries in `LANGS`, `KEEP` and `LANG_NAME` in `whisper/serve.py` and in `STOCK_PHRASES` (the stock-phrase guard)
-  in `whisper/sram_whisper.py`, and its density threshold for the long path's `sparse` recovery in
-  `whisper/longform.py`;
+  in `whisper/sram_whisper.py`, and its density threshold for the long path's `sparse` recovery and its text units
+  for the duplicate test of the output tidying (`TIDY_MIN`, `tidy_units`) in `whisper/longform.py`;
 - reference token ids of its FLEURS sets in `whisper/cer_debug/` (copied from `whisper/refdata`) and its
   normalisation and metric in `whisper/eval_sets.py` (word error rate for English, character error rate for
   Japanese).
@@ -192,15 +200,18 @@ process, in the construction order that was validated (Japanese first):
 
 ## API server
 
-`whisper/serve.py` is an OpenAI-compatible endpoint (`POST /v1/audio/transcriptions`, `GET /health`) on top of the
-same pipeline, without `prompt`, language detection, word timestamps or log probabilities; see
-[docs/SERVER.md](docs/SERVER.md#api). Audio of up to 30 s takes the utterance path; anything longer
-(any container that FFmpeg reads, up to four hours by default) takes the long path and can be returned as text,
-JSON with segment times, SRT or WebVTT. Short requests are served between the windows of a long job.
+`whisper/serve.py` is an OpenAI-compatible endpoint (`POST /v1/audio/transcriptions`, `GET /v1/models`, `GET
+/health`) on top of the same pipeline, without `prompt`, language detection, word timestamps or log probabilities;
+see [docs/SERVER.md](docs/SERVER.md#api). Audio of up to 30 s takes the
+utterance path; anything longer (any container that FFmpeg reads, up to four hours by default) takes the long path
+and can be returned as text, JSON with segment times, SRT or WebVTT. Short requests are served between the windows
+of a long job. Segments carry the same keys on both paths; a request that names no language is English; on the
+utterance path, an answer that is one of the model's stock phrases is replaced by an empty one when the VAD finds no
+speech in the audio.
 
 ```bash
 bash whisper/tools/serve.sh start        # holds the device lock until `serve.sh stop`
-curl http://127.0.0.1:9000/v1/audio/transcriptions -F file=@clip.wav -F language=en
+curl http://127.0.0.1:9000/v1/audio/transcriptions -F language=en -F file=@clip.wav
 ```
 
 `clip.wav` stands for an audio file of your own.
@@ -221,7 +232,7 @@ To keep it running as a systemd service (`whisper/tools/serve_unit.sh` prints th
 | `whisper/serve.py`, `tools/serve.sh`, `tools/serve_unit.sh` | API server, start / stop, systemd unit |
 | `whisper/longform.py`, `prep_helper.py`, `prep_client.py`, `vad_exact.py`, `decode_fast.py`, `split_model.py` | long audio: window / seek logic and output formats; host helper (decoding, exact parallel VAD) and its client |
 | `whisper/mk_longtest.py` | builds long test recordings from FLEURS clips |
-| `whisper/tools/` | job wrappers (`dev_batch.sh`, `cjob.sh`), comparison tools, validation chains |
+| `whisper/tools/` | job wrappers (`dev_batch.sh`, `cjob.sh`), comparison tools, validation chains, container setup, audio helpers for the server tests (`av_encode.py`, `pace_upload.py`) |
 | `whisper/*_test.py`, `*_probe.py`, other `whisper/*.py` | tests of single programs, measurement probes, evaluation scripts ([docs/FILEMAP.md](docs/FILEMAP.md)) |
 | `whisper/cer_debug/` | reference token ids of the validated state, copied here from `whisper/refdata`: `g28_*` (six FLEURS sets), `v17_*` (stress runs) |
 | `whisper/refdata` | git submodule: the data repository `blackhole-whisper-data` (reference token ids, token counts and keep lists made from datasets; CC BY-SA 4.0) |
@@ -239,7 +250,7 @@ to fetch the data.
 
 Every change to the single-utterance pipeline that was meant to keep the output was accepted only if the token ids
 stayed identical to the reference files. Changes that alter the text by design (the 8-bit number formats, the
-English keep list, the stock-phrase guard, the long path's recovery) were accepted after paired
+English keep list, the stock-phrase guard, the long path's recovery and tidying) were accepted after paired
 evaluations instead: on the six FLEURS sets, which were also used while developing them, and for the later changes
 also on held-out public corpora or on the long test files. The chain for the first kind is available:
 
@@ -258,16 +269,28 @@ job must be followed by `GUARD card healthy after the job`.
 
 ## Limits and open items
 
-- The utterance path uses the first 30 s of its input and has no VAD: silence or noise alone gives a stock
-  phrase, as the float32 model does. An utterance whose text needs more than 224 tokens is cut at that limit. Longer
-  audio goes through the server's long path.
+- The pipeline's command line (`sram_whisper.py`) uses the first 30 s of each clip and has no VAD: silence or noise
+  alone gives a stock phrase, as the float32 model does. An utterance whose text needs more than 224 tokens is cut
+  at that limit. The server's utterance path empties such an answer when the
+  long path's VAD finds no speech; noise and very short cuts can still return a few characters, and a stock phrase
+  really spoken too quietly for the VAD is emptied ([docs/SERVER.md](docs/SERVER.md#no-speech-on-the-utterance-path)).
 - Long path: segment times only (no word timestamps), no `prompt`, no conditioning on the previous window's text,
   no language detection (the request names the language), greedy decoding. Speech that the VAD does not detect is
-  not transcribed. The recovery steps that are on by default (per-span level normalisation, re-decoding of skipped
+  not transcribed. Overlaps in time are removed from the output, but a partial repetition at a seam between two
+  windows that do not overlap stays. The recovery steps that are on by default (per-span level normalisation, re-decoding of skipped
   speech; `gap_fill` in [docs/SERVER.md](docs/SERVER.md)) have thresholds chosen on a limited set of recordings;
   on three of sixteen public test files they made the result slightly worse. Recovery decodes some audio a second
-  time, so text can appear twice or a correct text can be replaced. A window whose whole text is a stock phrase
-  ("Thank you.") gives no text on the long path, also when it was really spoken.
+  time, so text can appear twice or a correct text can be replaced; `tidy` removes a repeated recovery segment only
+  when it overlaps its neighbour in time, and then also drops a repetition that was really spoken. A window whose
+  whole text is a stock phrase ("Thank you.") gives no text on the long path, also when it was really spoken. Ogg
+  Opus at 32 kbit/s costs up to a few points of error on hard recordings.
+- Upload streaming and Ogg Opus decoding were tested on loopback with a paced client and with files made by libopus
+  through PyAV; real network clients and other encoders were not tested. The parallel Opus decoder (the default,
+  `--opus-workers 4`) compares 50 packets at each piece boundary: the first boundary against the sequential decoder
+  that decoded the start of the stream, later ones against the neighbouring piece, at 48 kHz. The last piece's end,
+  the conversion to 16 kHz and a divergence inside a piece are not compared with anything. That the samples equal
+  those of sequential decoding (`--stream-upload off --opus-workers 0`) is argued from where FFmpeg's decoder resets
+  its state and was tested on the files named in [docs/SERVER.md](docs/SERVER.md); it is not proven.
 - The server is meant for a trusted network ([docs/SERVER.md](docs/SERVER.md#limits)): there are no time-outs on
   requests or uploads, some limits are checked only after part of their cost is paid, an audio-prep helper that stops
   reading its input blocks the whole server, and SRT / WebVTT text is not escaped.

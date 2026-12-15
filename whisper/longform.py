@@ -21,7 +21,7 @@ SeekerX (docs/SERVER.md, "gap_fill"): the same seek rule plus the recovery optio
 speech span, pre-padding of regions, stock-phrase windows dropped, sparse segments redone, uncovered VAD speech decoded
 alone). Seeker itself is unchanged: a request without the options runs exactly method B.
 """
-import collections
+import collections, zlib
 
 import numpy as np
 
@@ -29,6 +29,13 @@ SR = 16000
 WIN = 30 * SR                   # samples per window (3000 mel frames)
 TS_STEP = 320                   # samples per timestamp step (0.02 s)
 MIN_WIN = int(0.1 * SR)         # a window shorter than this is not decoded (counted as tail_skipped)
+
+
+def compression_ratio(text):
+    """openai-whisper's compression_ratio (the formula of sram_whisper.compression_ratio, which the utterance path's
+    "cr" uses; copied here because this module imports no pipeline code): utf-8 bytes / zlib-compressed bytes."""
+    b = text.encode("utf-8")
+    return len(b) / len(zlib.compress(b)) if b else 0.0
 
 
 class Seeker:
@@ -145,7 +152,7 @@ class Seeker:
                 self.segments.append(s)
         self.counts["rule_" + rule.split("+")[0]] += 1
         self.windows.append(dict(tag=self.tag, start=seek / SR, end=end / SR, next=nxt / SR, stop=stop, rule=rule,
-                                 tokens=len(ids), n_ts=sum(ists), **(metrics or {})))
+                                 tokens=len(ids), n_ts=sum(ists), cr=compression_ratio(self.text(ids)), **(metrics or {})))
         self.cur[0] = nxt
 
     # ---- one go --------------------------------------------------------------------------------------------------
@@ -472,7 +479,7 @@ class SeekerX(Seeker):
         self.counts["rule_" + rule.split("+")[0]] += 1
         tag = {"main": self.tag, "sparse": "S", "fill": "F"}[r.kind]
         self.windows.append(dict(tag=tag, start=seek / SR, end=end / SR, next=nxt / SR, stop=stop, rule=rule,
-                                 tokens=len(ids), n_ts=sum(ists), **(metrics or {})))
+                                 tokens=len(ids), n_ts=sum(ists), cr=compression_ratio(self.text(ids)), **(metrics or {})))
         r.seek = nxt
 
     def run_all(self, ts_window, audio):
@@ -486,15 +493,118 @@ class SeekerX(Seeker):
         return self
 
 
+# ---- tidy: the response's segments without time overlap (docs: serve.py, request field "tidy") -----------------------
+TIDY_MIN = {"ja": 2, "en": 1}           # smallest duplicate that is dropped: ja characters / en words (normalised)
+
+
+def tidy_units(text, lang):
+    """the normalisation of the long-file scoring (docs/SERVER.md, Measurements): ja = characters after NFKC with every
+    non-word character and _ removed; en = lower-case words after NFKC, split on every non-word character and _"""
+    import re, unicodedata
+    s = unicodedata.normalize("NFKC", text)
+    if lang == "ja":
+        return list(re.sub(r"[\W_]", "", s))
+    return [w for w in re.split(r"[\W_]+", s.lower()) if w]
+
+
+def tidy(segments, windows, lang, ndigits=3):
+    """(new segment list, counts) for a long-path response; segments and windows as Seeker / SeekerX keep them
+    (segment: start, end, ids, text, win; window: start, end, tag). Works on copies: the input lists and dicts are
+    not changed, ids and text of a kept segment are never edited. Times are rounded to ndigits first (the response's
+    resolution), so that the same rule applied to a saved response gives the same result.
+      1. clamp: start and end limited to the segment's own window [start, end]; end >= start.
+      2. duplicates: neighbours in the given order from different windows, at least one of them a recovery piece
+         (tag S or F), overlapping in time after step 1: the recovery segment (the later one if both are) is dropped
+         when its whole normalised text (tidy_units) is a suffix of the earlier segment's (it is the later one) or a
+         prefix of the later segment's (it is the earlier one), at least TIDY_MIN[lang] units long.
+      3. overlap: segments in (start, end) order; for neighbours a, b with b.start < a.end: a.end < b.end ->
+         b.start = a.end; else (b ends inside a) a.end = b.start when b.start > a.start. The rest (b inside a and
+         not starting after it: the same start and end, or b.start <= a.start after a's start was trimmed): a and b
+         meet at the midpoint m of [a.start, b.end] (a.end = b.start = m: both keep a length and stay inside their
+         windows); if even that is empty (b.end <= a.start), b becomes a point at a.end. Output: (start, end) order.
+    counts: clamped (segments changed by step 1), dropped (step 2), trimmed (segments changed by step 3); split /
+    point: how often step 3's last two cases occurred (included in trimmed)."""
+    rd = lambda t: round(float(t), ndigits)
+    rec = lambda s: windows[s["win"]].get("tag") in ("S", "F")
+    cnt = dict(clamped=0, dropped=0, trimmed=0, split=0, point=0)
+    segs = []
+    for s in segments:                                       # 1. clamp
+        w = windows[s["win"]]
+        lo, hi = rd(w["start"]), rd(w["end"])
+        a, b = rd(s["start"]), rd(s["end"])
+        a2 = min(max(a, lo), hi)
+        b2 = min(max(b, a2), hi)
+        cnt["clamped"] += (a2, b2) != (a, b)
+        segs.append(dict(s, start=a2, end=b2))
+    ov = lambda a, b: b["start"] < a["end"] and a["start"] < b["end"]
+    m = TIDY_MIN[lang]
+    out = []
+    for s in segs:                                           # 2. duplicates
+        keep = True
+        while out:
+            a = out[-1]
+            if a["win"] == s["win"] or not (rec(a) or rec(s)) or not ov(a, s):
+                break
+            if rec(s):                                       # the later one (also when both are recovery pieces)
+                x, y = tidy_units(s["text"], lang), tidy_units(a["text"], lang)
+                if m <= len(x) <= len(y) and y[len(y) - len(x):] == x:
+                    keep = False
+                    cnt["dropped"] += 1
+                break
+            x, y = tidy_units(a["text"], lang), tidy_units(s["text"], lang)
+            if m <= len(x) <= len(y) and y[:len(x)] == x:
+                out.pop()
+                cnt["dropped"] += 1
+                continue
+            break
+        if keep:
+            out.append(s)
+    out.sort(key=lambda s: (s["start"], s["end"]))           # 3. no overlap (stable: ties keep their order)
+    changed = set()
+    for i in range(1, len(out)):
+        a, b = out[i - 1], out[i]
+        if b["start"] >= a["end"]:
+            continue
+        if a["end"] < b["end"]:
+            b["start"] = a["end"]
+            changed.add(i)
+        elif b["start"] > a["start"]:
+            a["end"] = b["start"]
+            changed.add(i - 1)
+        elif b["end"] > a["start"]:                          # b inside a, not starting after it: split
+            a["end"] = b["start"] = rd((a["start"] + b["end"]) / 2)
+            changed.update((i - 1, i))
+            cnt["split"] += 1
+        else:                                                # b wholly before a's (trimmed) start: a point
+            b["start"] = b["end"] = a["end"]
+            changed.add(i)
+            cnt["point"] += 1
+    cnt["trimmed"] = len(changed)
+    return out, cnt
+
+
 # ---- output ----------------------------------------------------------------------------------------------------------
 def full_text(segments):
     return "".join(s["text"] for s in segments).strip()
 
 
-def api_segments(segments, ndigits=3):
-    """verbose_json segments: id, start, end, text, tokens (ids incl. timestamp tokens), window."""
-    return [dict(id=i, start=round(s["start"], ndigits), end=round(s["end"], ndigits), text=s["text"], tokens=s["ids"],
-                 window=s["win"]) for i, s in enumerate(segments)]
+def api_segments(segments, windows=None, ndigits=3):
+    """verbose_json segments, with the keys of the utterance path's segment plus "window", in this order: id, seek
+    (start of the segment's window in 10-ms frames), start, end, text, tokens (ids incl. timestamp tokens),
+    temperature (0.0: every window is one greedy timestamp-mode pass, decode_timestamps has no sampled pass),
+    compression_ratio (of the window's whole text, the utterance path's formula; shared by the segments of a window,
+    as openai-whisper does), window (index into the windows). avg_logprob / no_speech_prob are not given: the card
+    returns token ids only. windows=None (older callers): the earlier keys id, start, end, text, tokens, window."""
+    if windows is None:
+        return [dict(id=i, start=round(s["start"], ndigits), end=round(s["end"], ndigits), text=s["text"],
+                     tokens=s["ids"], window=s["win"]) for i, s in enumerate(segments)]
+    out = []
+    for i, s in enumerate(segments):
+        w = windows[s["win"]]
+        out.append(dict(id=i, seek=int(round(w["start"] * SR)) // 160, start=round(s["start"], ndigits),
+                        end=round(s["end"], ndigits), text=s["text"], tokens=s["ids"], temperature=0.0,
+                        compression_ratio=round(w["cr"], ndigits), window=s["win"]))
+    return out
 
 
 def _ts(t, sep):

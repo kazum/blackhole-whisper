@@ -3,6 +3,9 @@
   c = PrepClient(python, script, args, log=print, on_exit=None)
   c.start(timeout=60)                         # blocks until the helper says "ready"
   c.submit(job_id, data_bytes, params, handler)   # handler(event_dict, fd_or_None), called in the reader thread
+  c.submit_fd(job_id, fd, nbytes, params, handler, grow=False)   # the upload already in a memfd (sent, not copied);
+                                              # grow=True: still arriving, c.feed(job_id, nbytes[, end=True]) as it grows
+  c.vad(job_id, fd, n, params, handler)       # utterance VAD on n float32 samples in a memfd: one {"ev": "vad"} event
   c.cancel(job_id);  c.close()
 A "pcm" event comes with a file descriptor (memfd of float32 samples); the handler owns it. When the helper exits,
 every open job's handler gets {"ev": "error", "status": 500, ...} and on_exit(returncode) is called.
@@ -10,7 +13,7 @@ every open job's handler gets {"ev": "error", "status": 500, ...} and on_exit(re
 import json, os, socket, subprocess, threading, time
 
 TAG = "tt_asr_prep_helper"          # literal: serve.sh ends stale helpers by this tag (pkill -f)
-FINAL = ("short", "done", "error")
+FINAL = ("short", "done", "error", "spec_fail", "vad")
 
 
 class PrepError(Exception):
@@ -59,20 +62,43 @@ class PrepClient:
             mv, off = memoryview(data), 0
             while off < len(mv):
                 off += os.write(fd, mv[off:off + (64 << 20)])
-            line = (json.dumps(dict(params, op="job", id=job_id, nbytes=len(data))) + "\n").encode()
-            with self.lock:
-                if not self.alive:
-                    raise PrepError("the prep helper is not running")
-                self.handlers[job_id] = handler
-                try:
-                    socket.send_fds(self.sock, [b"job"], [fd])
-                    self.proc.stdin.write(line)
-                    self.proc.stdin.flush()
-                except OSError as e:
-                    self.handlers.pop(job_id, None)
-                    raise PrepError(f"the prep helper is not reachable: {e}")
+            self.submit_fd(job_id, fd, len(data), params, handler)
         finally:
             os.close(fd)
+
+    def submit_fd(self, job_id, fd, nbytes, params, handler, grow=False):
+        """fd stays the caller's (the helper gets its own copy)"""
+        line = (json.dumps(dict(params, op="job", id=job_id, nbytes=nbytes, **({"grow": True} if grow else {})))
+                + "\n").encode()
+        self._send(job_id, fd, line, handler)
+
+    def vad(self, job_id, fd, n, params, handler):
+        """utterance VAD (prep_helper "vad" op) on n float32 samples in the memfd fd (stays the caller's)"""
+        self._send(job_id, fd, (json.dumps(dict(params, op="vad", id=job_id, n=n)) + "\n").encode(), handler)
+
+    def _send(self, job_id, fd, line, handler):
+        with self.lock:
+            if not self.alive:
+                raise PrepError("the prep helper is not running")
+            self.handlers[job_id] = handler
+            try:
+                socket.send_fds(self.sock, [b"job"], [fd])
+                self.proc.stdin.write(line)
+                self.proc.stdin.flush()
+            except OSError as e:
+                self.handlers.pop(job_id, None)
+                raise PrepError(f"the prep helper is not reachable: {e}")
+
+    def feed(self, job_id, nbytes, end=False):
+        """a grow job's valid upload bytes so far (end: the final size); ignored once the job has ended"""
+        with self.lock:
+            if self.alive and job_id in self.handlers:
+                try:
+                    self.proc.stdin.write((json.dumps(dict(op="end" if end else "data", id=job_id, nbytes=nbytes))
+                                           + "\n").encode())
+                    self.proc.stdin.flush()
+                except OSError:
+                    pass
 
     def cancel(self, job_id):
         with self.lock:

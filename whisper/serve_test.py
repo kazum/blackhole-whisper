@@ -5,6 +5,8 @@
   python3 serve_test.py robust [--upload-limit-mb 2048] [--max-audio-s 14400]   bad inputs, routing (mode), formats,
                                long-path edge cases; after each, a good request must still match
   python3 serve_test.py auth --key K                            (server started with ASR_API_KEY=K)
+  python3 serve_test.py api                                     GET /v1/models, default language, segment keys on both
+                               paths, no speech -> empty answer (all formats), vad_filter=false -> as before
   python3 serve_test.py burst --n 40 --conc 8 [--lang ja]       many requests at once (used around SIGTERM)
   common: --url http://127.0.0.1:9000  --key K (bearer token sent with every request)
 """
@@ -135,6 +137,10 @@ def ident(a):
               + (f" differ: {diff[:10]}" if diff else ""))
         if not rs:
             continue
+        vs = [r["srv"].get("vad", {}).get("speech", "absent") if r["srv"].get("vad", {}).get("consulted", True) else "skip" for r in rs]
+        print(f"VAD {l}: not consulted {vs.count('skip')}, speech {vs.count(True)}, no speech (empty answer) {vs.count(False)}, no verdict {vs.count(None)}, "
+              f"field absent {vs.count('absent')}" + (f"; empty: {[r['file'] for r in rs if r['srv'].get('vad', {}).get('speech') is False][:10]}"
+                                                      if False in vs else ""))
         cm = [r["client_ms"] for r in rs]
         g = lambda k: [r["srv"][k] for r in rs]
         print(f"LAT {l} client ms: median {pct(cm, 50):.2f} p95 {pct(cm, 95):.2f} p99 {pct(cm, 99):.2f} max {max(cm):.2f} | "
@@ -266,8 +272,9 @@ def robust(a):
     s, d, ms, ct = c.transcribe(good, "ja", fmt="text")
     print(f"ROBUST text format: status {s} content-type {ct} body {d[:60].decode('utf-8', 'replace')!r}...")
     case("text format", 200, s, b"{}", ms)
-    s, d, ms, ct = c.transcribe(good, None, fmt="json")
-    case("no language (server default)", 200, s, d, ms)
+    s, d, ms, ct = c.transcribe(good, None)
+    lg = json.loads(d).get("language") if s == 200 else None
+    case(f"no language -> server default ({lg})", 200 if lg == "english" else "language english", s, d, ms)
     case("31 s audio, mode=utterance", 413, *c.transcribe(wav_bytes(long31, 16000), "ja", extra=[("mode", "utterance")])[:3])
     s, d, ms, _ = c.transcribe(wav_bytes(long31, 16000), "ja")
     j = json.loads(d) if s == 200 else {}
@@ -398,10 +405,142 @@ def auth(a):
         ok = s == want and (s != 200 or json.loads(d)["ids"] == refs["en"]["f0000.wav"])
         out.append(ok)
         print(f"AUTH {'PASS' if ok else 'FAIL'} {name}: status {s} (want {want}) {d[:100]!r}", flush=True)
+    for name, k, want in [("GET /v1/models, no token", None, 401), ("GET /v1/models, right token", a.key, 200)]:
+        s, d, _, _ = c.req("GET", "/v1/models", key=k)
+        ok = s == want
+        out.append(ok)
+        print(f"AUTH {'PASS' if ok else 'FAIL'} {name}: status {s} (want {want}) {d[:100]!r}", flush=True)
     s, d, _, _ = c.req("GET", "/health", key=None)
     print(f"AUTH /health without token: {s}")
     print(f"AUTH {sum(out)}/{len(out)} passed")
     return 0 if all(out) else 1
+
+
+SEG_KEYS = ["id", "seek", "start", "end", "text", "tokens", "temperature", "compression_ratio", "window"]
+
+
+def api(a):
+    """the API additions of 2026-12-15 (models, default language, segment keys, empty answer without speech)"""
+    import soundfile as sf
+    refs = load_refs()
+    c = Client(a.url, a.key)
+    res = []
+
+    def check(name, ok, info=""):
+        res.append(bool(ok))
+        print(f"API {'PASS' if ok else 'FAIL'} {name}{': ' + info if info else ''}", flush=True)
+
+    def js(d):
+        try:
+            return json.loads(d)
+        except ValueError:
+            return {}
+    # A. models
+    s, d, _, _ = c.req("GET", "/v1/models")
+    j = js(d)
+    check("GET /v1/models", s == 200 and j.get("object") == "list" and [m.get("id") for m in j.get("data", [])] == ["whisper-large-v3-turbo"]
+          and all(m.get("object") == "model" and isinstance(m.get("created"), int) and m.get("owned_by") == "local" for m in j["data"]),
+          f"{s} {d[:150]!r}")
+    s, d, _, _ = c.req("GET", "/v1/models/whisper-large-v3-turbo")
+    j = js(d)
+    check("GET /v1/models/whisper-large-v3-turbo", s == 200 and j.get("id") == "whisper-large-v3-turbo" and j.get("object") == "model",
+          f"{s} {d[:150]!r}")
+    s, d, _, _ = c.req("GET", "/v1/models/whisper-1")
+    j = js(d)
+    check("GET /v1/models/whisper-1 -> 404 in the error format", s == 404 and set(j.get("error", {})) == {"message", "type", "param", "code"},
+          f"{s} {d[:150]!r}")
+    # C. default language, no detection
+    s, h = c.health()
+    check("/health default_language en, language_detection false", h.get("default_language") == "en" and h.get("language_detection") is False,
+          f"{h.get('default_language')} {h.get('language_detection')}")
+    en = open(f"{CLIPS['en']}/f0000.wav", "rb").read()
+    s, d, _, _ = c.transcribe(en, None)
+    j = js(d)
+    check("no language field -> english, ids = English reference", s == 200 and j.get("language") == "english" and j.get("ids") == refs["en"]["f0000.wav"],
+          f"{s} {j.get('language')}")
+    for name, extra in (("language=auto", [("language", "auto")]), ("prompt", [("prompt", "x")])):
+        s, d, _, _ = c.transcribe(en, None if name == "prompt" else None, extra=extra)
+        check(f"{name} -> 400", s == 400, f"{s} {d[:100]!r}")
+    # B. segment keys on both paths
+    ja = open(f"{CLIPS['ja']}/f0000.wav", "rb").read()
+    s, d, _, _ = c.transcribe(ja, "ja")
+    j = js(d)
+    sg = j.get("segments", [{}])
+    check("utterance path segment keys", s == 200 and len(sg) == 1 and list(sg[0]) == SEG_KEYS and sg[0]["window"] == 0 and sg[0]["seek"] == 0
+          and j["ids"] == refs["ja"]["f0000.wav"] and j["server"]["vad"]["speech"] is not False, f"{list(sg[0]) if sg else None} vad {j.get('server', {}).get('vad')}")
+    x, _ = sf.read(f"{CLIPS['ja']}/f0000.wav", dtype="float32")
+    long31 = np.concatenate([x] * 4)[:31 * 16000]
+    s, d, _, _ = c.transcribe(wav_bytes(long31, 16000), "ja")
+    j = js(d)
+    sg = j.get("segments", [])
+    wd = j.get("server", {}).get("windows_detail", [])
+    ok = s == 200 and j["server"].get("path") == "long" and sg and all(list(g) == SEG_KEYS for g in sg)
+    ok = ok and all(g["seek"] == int(round(wd[g["window"]][0] * 16000)) // 160 and g["temperature"] == 0.0
+                    and isinstance(g["compression_ratio"], float) for g in sg)
+    ok = ok and all(g["compression_ratio"] == h["compression_ratio"] for g in sg for h in sg if g["window"] == h["window"])
+    check("long path segment keys (seek = window start in 10-ms frames, temperature 0.0, compression_ratio per window)", ok,
+          f"{len(sg)} segments, first {({k: v for k, v in sg[0].items() if k not in ('text', 'tokens')}) if sg else None}")
+    # D. the server's --utterance-vad mode decides what is expected (run this mode against a server in each mode):
+    # phrase: the VAD is consulted only for a stock-phrase answer (silence -> the stock phrase -> consulted -> empty;
+    # -20 dBFS noise -> 2 characters, not a stock phrase -> the card's answer, helper untouched; -60 dBFS noise gives the
+    # stock phrase in ja); all: every request,
+    # no speech -> empty; off: never. vad_filter=false: no VAD in any mode.
+    mode = c.health()[1].get("utterance_vad", {}).get("mode")
+    check(f"/health utterance_vad.mode ({mode})", mode in ("phrase", "all", "off"), str(mode))
+    sil = wav_bytes(np.zeros(5 * 16000, np.float32), 16000)
+    rng = np.random.default_rng(1)
+    noise = wav_bytes((rng.standard_normal(5 * 16000) * 10 ** (-20 / 20)).astype(np.float32), 16000, subtype="PCM_16")
+    h0 = c.health()[1].get("utterance_vad", {})
+    n_empty = n_cons = n_skip = 0
+    for name, data, lg, stock in (("silence 5 s ja", sil, "ja", True), ("silence 5 s en", sil, "en", True),
+                                  ("white noise -20 dBFS 5 s ja", noise, "ja", False)):
+        s, d, _, _ = c.transcribe(data, lg, extra=[("vad_filter", "false")])
+        j = js(d)
+        v = j.get("server", {}).get("vad", {})
+        card = j.get("text")
+        check(f"{name}, vad_filter=false -> the card's answer, VAD not consulted", s == 200 and len(j.get("ids", [])) >= 1
+              and len(j.get("segments", [])) == 1 and v.get("filter") is False and v.get("consulted") is False
+              and v.get("speech") is None and v.get("mode") == mode, f"{s} {len(card or '')} chars, vad {v}")
+        cons = mode == "all" or (mode == "phrase" and stock)
+        s, d, _, _ = c.transcribe(data, lg)
+        j = js(d)
+        v = j.get("server", {}).get("vad", {})
+        if cons:
+            n_cons += 1; n_empty += 1
+            check(f"{name}, verbose_json ({mode}) -> consulted, empty", s == 200 and j.get("text") == "" and j.get("ids") == []
+                  and j.get("segments") == [] and v.get("consulted") is True and v.get("speech") is False and v.get("regions") == 0
+                  and v.get("mode") == mode and j.get("duration") == 5.0, f"{s} text {len(j.get('text') or '')} chars vad {v}")
+        else:
+            n_skip += mode == "phrase"
+            check(f"{name}, verbose_json ({mode}) -> not consulted, the card's answer", s == 200 and j.get("text") == card
+                  and len(j.get("segments", [])) == 1 and v.get("consulted") is False and v.get("speech") is None
+                  and v.get("mode") == mode and set(v) == {"mode", "filter", "consulted", "speech"}, f"{s} vad {v}")
+        if cons:
+            for fmt, want in (("json", None), ("text", b"\n"), ("srt", b""), ("vtt", None)):
+                s, d, _, ct = c.transcribe(data, lg, fmt=fmt)
+                n_cons += 1; n_empty += 1
+                ok = s == 200 and (js(d) == {"text": ""} if fmt == "json" else d == want if fmt == "text" else d.strip() == b""
+                                   if fmt == "srt" else d.decode().split("\n")[0] == "WEBVTT" and "-->" not in d.decode())
+                check(f"{name}, {fmt} -> empty", ok, f"{d[:60]!r} {ct}")
+        s, d, _, _ = c.transcribe(data, lg, extra=[("mode", "long")])
+        j = js(d)
+        check(f"{name}, mode=long -> empty", s == 200 and j.get("text") == "" and j.get("segments") == [], f"{s} {len(j.get('text') or '')} chars")
+    # speech: vad_filter true / false give the reference ids; consulted only in all
+    for l in ("ja", "en"):
+        for f in ("f0000.wav", "f0001.wav", "f0002.wav"):
+            dd = open(f"{CLIPS[l]}/{f}", "rb").read()
+            r = [js(c.transcribe(dd, l, extra=ex)[1]) for ex in ([], [("vad_filter", "false")])]
+            v = r[0].get("server", {}).get("vad", {})
+            n_cons += mode == "all"; n_skip += mode == "phrase"
+            check(f"{l} {f}: vad_filter true / false -> ids = reference ({mode}: consulted {mode == 'all'})",
+                  all(x.get("ids") == refs[l][f] for x in r) and v.get("consulted") is (mode == "all")
+                  and v.get("speech") is (True if mode == "all" else None), f"vad {v}")
+    h1 = c.health()[1].get("utterance_vad", {})
+    dlt = {k: h1.get(k, 0) - h0.get(k, 0) for k in ("consulted", "empty", "kept", "not_consulted", "not_requested")}
+    want = dict(consulted=n_cons, empty=n_empty, kept=n_cons - n_empty, not_consulted=n_skip, not_requested=3 + 6)
+    check("/health utterance_vad counts", dlt == want and h1.get("failed_open") == h0.get("failed_open"), f"{dlt} want {want}")
+    print(f"API {sum(res)}/{len(res)} passed")
+    return 0 if all(res) else 1
 
 
 def burst(a):
@@ -434,7 +573,7 @@ def burst(a):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=("ident", "robust", "auth", "burst"))
+    ap.add_argument("mode", choices=("ident", "robust", "auth", "burst", "api"))
     ap.add_argument("--url", default="http://127.0.0.1:9000")
     ap.add_argument("--key", default=os.environ.get("ASR_TEST_KEY"))
     ap.add_argument("--conc", type=int, default=1)
@@ -445,4 +584,4 @@ if __name__ == "__main__":
     ap.add_argument("--upload-limit-mb", type=float, default=2048, help="robust: the server's --max-upload-mb")
     ap.add_argument("--max-audio-s", type=float, default=14400, help="robust: the server's --max-audio-s")
     a = ap.parse_args()
-    sys.exit({"ident": ident, "robust": robust, "auth": auth, "burst": burst}[a.mode](a))
+    sys.exit({"ident": ident, "robust": robust, "auth": auth, "burst": burst, "api": api}[a.mode](a))

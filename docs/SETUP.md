@@ -66,8 +66,12 @@ bash whisper/tools/make_container.sh            # creates and starts the contain
 docker exec ttw bash -c "cd /tt && python3 /work/tt_health.py"     # prints HEALTH OK (only while no job or server uses the card)
 ```
 
-`make_container.sh` runs the image with `--privileged --network host`, the card (`/dev/tenstorrent`), the huge
-pages, and the mounts below, which every script in the repository assumes. Then (network access needed; a few
+`make_container.sh` runs the image with `--init --privileged --network host`, a memory limit with the same value
+for `--memory` and `--memory-swap` (so a runaway job is stopped at the limit instead of filling the host's swap),
+the card (`/dev/tenstorrent`), the huge pages, and the mounts below, which every script in the repository assumes.
+With `--init`, PID 1 in the container is docker's init, which reaps processes whose parent has gone (for example
+the prep helper's decoder processes after a job that was cut off); without it they stay as zombies until the
+container is restarted. Then (network access needed; a few
 minutes; `TT_SKIP_PIP=1` skips both steps):
 
 1. it installs the packages of `whisper/tools/requirements-torch.txt` (from download.pytorch.org) and
@@ -97,8 +101,9 @@ The mounts:
 | `/root/.cache/huggingface` | `$HF_HOME` or `~/.cache/huggingface` |
 
 Environment variables it understands: `TT_CONTAINER` (name, default `ttw`), `TT_IMAGE`, `TT_MEM` (memory limit,
-default `96g`: a runaway host process in the container once grew to 190 GB), `TT_BOARD_NAME_FILE` (the workaround
-of section 1). The container only sleeps; all jobs are started in it with the two wrappers below. Commands are run
+default `96g`, used for `--memory` and `--memory-swap`: a runaway host process in the container once grew to
+190 GB), `TT_BOARD_NAME_FILE` (the workaround of section 1). The container only sleeps (`sleep infinity` under the
+init process); all jobs are started in it with the two wrappers below. Commands are run
 with the working directory `/tt`. The commands in these documents name the container `ttw`, the default; if you set
 `TT_CONTAINER`, use that name in them instead (the wrappers and `serve.sh` read `TT_CONTAINER` themselves).
 
@@ -117,8 +122,8 @@ Use these for everything; they are what kept the card and the host healthy durin
   when the card is still unhealthy after the reset). Prints `GUARD exit <code>` and `GUARD card healthy after the
   job`; do not trust a job's output without the second line, and check the first: the script itself exits 0 also
   after a failed job or a time-out. The command must not contain quotes or pipes: put anything complex into a script.
-  Before the job it kills processes in the container that are older than 3 hours, except PID 1, so use it only with
-  a container that runs nothing else that long.
+  Before the job it kills processes in the container that are older than 3 hours, except PID 1 and the container's
+  own `sleep infinity`, so use it only with a container that runs nothing else that long.
 - `whisper/tools/cjob.sh <seconds> "<command>"` - a host-only job in the container (evaluation, comparisons), with
   the time-out inside the container. A plain `docker exec` keeps running when its client is stopped.
 - `ttrun "<command>"` (repository root) takes the same device lock and runs the command in the container, without

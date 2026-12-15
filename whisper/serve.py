@@ -4,7 +4,9 @@ Start (inside the container, cwd /tt; normally through tools/serve.sh start|stop
   python3 /work/serve.py [--host 127.0.0.1] [--port 9000] [--language en] [--default-mode auto] [--max-upload-mb 2048]
                          [--max-audio-s 14400] [--max-queue 64] [--max-long-jobs 8] [--min-seconds 0.1]
                          [--prep-python /opt/asr-prep/venv/bin/python] [--vad-threads 6] [--warmup-audio FILE] [--log-text]
-  Environment ASR_API_KEY (optional): if set, every /v1/* request needs "Authorization: Bearer <key>".
+                         [--stream-upload on|off] [--opus-workers 4] [--utterance-vad phrase|all|off]
+  Environment ASR_API_KEY (optional): if set, every /v1/* request (transcriptions and models) needs
+  "Authorization: Bearer <key>"; /health never does.
 
 API
   POST /v1/audio/transcriptions   multipart/form-data
@@ -17,22 +19,51 @@ API
     mode             auto (default --default-mode): audio of at most 30.0 s -> utterance path (one pass, as before),
                      longer -> long path; utterance: always the utterance path (longer than 30.0 s -> 413);
                      long: the long path also for short audio
-    language         ja | en (default --language, en); anything else -> 400. No language detection.
+    language         ja | en (default --language, en); anything else (also "auto") -> 400. No language detection: a
+                     request that names no language is decoded as the default language.
     model            accepted and ignored
     response_format  json (default: {"text": ...}) | text (text/plain) | srt | vtt | verbose_json
+                     segment keys on both paths, in this order: id, seek, start, end, text, tokens, temperature,
+                      compression_ratio, window. avg_logprob and no_speech_prob are NOT given: the card returns token ids
+                      only, and a made-up value would silently switch off a client's own checks.
                      utterance path verbose_json: {"task", "language" (japanese/english), "duration", "text", "ids"
-                      (token ids incl. end of text), "segments": [one segment 0 .. duration], "server": {timings in ms
-                      (recv, decode, queue, worker, handler) and the pipeline's metrics (feat_ms, enc_ms, reload_ms,
-                      prefix_ms, loop_ms, wall_ms, tokens, cr, fallback, temp, early_stop, rewinds, guard, guard_used,
-                      ...), "fe_frames"}}; srt / vtt: that one segment
-                     long path verbose_json: {"task", "language", "duration", "text", "segments": [{"id", "start",
-                      "end", "text", "tokens" (ids incl. timestamp tokens), "window"}], "server": {timing breakdown in s,
+                      (token ids incl. end of text), "segments": [one segment 0 .. duration: seek 0, temperature and
+                      compression_ratio of the pass that produced the text (server.temp / cr), window 0], "server":
+                      {timings in ms (recv, decode, queue, worker, handler) and the pipeline's metrics (feat_ms, enc_ms,
+                      reload_ms, prefix_ms, loop_ms, wall_ms, tokens, cr, fallback, temp, early_stop, rewinds, guard,
+                      guard_used, ...), "fe_frames", "vad" (see vad_filter)}}; srt / vtt: that one segment
+                     utterance path, no speech: when the VAD (vad_filter) finds no speech region the answer is empty:
+                      text "", ids [], segments [] (text format: an empty line; srt / vtt: no cues; json {"text": ""})
+                     long path verbose_json: {"task", "language", "duration", "text", "segments": [{"id", "seek" (start
+                      of the segment's window in 10-ms frames), "start", "end", "text", "tokens" (ids incl. timestamp
+                      tokens), "temperature" (0.0: one greedy timestamp-mode pass per window), "compression_ratio" (of
+                      the window's text, shared by its segments), "window"}], "server": {timing breakdown in s,
                       counts, "windows": [[start, end, next, stop, rule, tokens, timestamp tokens(, tag B/A | S sparse redo |
-                      F gap fill: with recovery on)], ...], "ignored"}}
+                      F gap fill: with recovery on)], ...], "ignored", "tidy" (see tidy), "stream": {"mode", "streamed" (the job ran while the
+                      upload arrived), "restarted" (why a speculative job was replaced, or null), "started_at_s",
+                      "upload_end_at_s", "verified_at_s", "first_window_before_upload_end_s", "vad_done_after_upload_end_s"}}};
+                      times from the start of the request; "decode_s" runs from the helper job's start, so for a streamed
+                      job it includes the upload; "starved_s" includes the time the card waited for the upload
     temperature      absent or 0; anything else -> 400
     prompt, timestamp_granularities[]=word, condition_on_previous_text=true -> 400 (not supported);
     timestamp_granularities[]=segment is accepted
-    vad_filter       true (default) | false: long path without VAD (the seek rule over the whole file)
+    vad_filter       true (default) | false: long path without VAD (the seek rule over the whole file); utterance path:
+                     the long path's VAD (same model, vad_threshold, vad_agc, span and merge rules) run by the prep
+                     helper on the samples the card decoded may turn the answer into the empty answer; it only decides,
+                     the card's input is not changed. When it is consulted depends on --utterance-vad:
+                       phrase (default): only when the card's final text (after the guard) is a stock phrase
+                         (sram_whisper.STOCK_PHRASES[language] after sram_whisper._norm_phrase), after the card is done;
+                         empty answer when both agree (stock phrase and no speech region). Every other request does not
+                         touch the helper.
+                       all: on every request, in the helper while the card decodes; no speech region alone -> the empty
+                         answer. Costs real speech: 11 of 3,500 held-out clips with speech came back empty (7 short
+                         quiet en_ami words, 4 ja_reazon clips, one of them 6.7 s).
+                       off: never.
+                     server.vad = {"mode" (phrase | all | off), "filter" (the field), "consulted" (bool), "speech"
+                     (true | false | null), and when consulted "regions", "speech_s", "max_prob", "ms" (helper wall),
+                     "wait_ms" (after the card was done)}; consulted and speech null = no verdict (helper not available,
+                     VAD error, or no verdict UTT_VAD_WAIT_S after the card: a safety net), with "reason": the card's
+                     answer is returned (fail open) and counted. false: no VAD in any mode, as before.
     vad_threshold    Silero speech threshold, default 0.35 (0 < t < 1)
     vad_agc          true (default) | false: gain normalisation before the VAD
     vad_sequential   true: diagnostic - VAD as one sequential call after decoding (regions only at the end)
@@ -43,12 +74,33 @@ API
                      again on their own. level / fill / sparse need the streaming VAD (vad_filter=true, not
                      vad_sequential; server.recover.not_applied lists the parts a request could not use); the
                      utterance path ignores the field
+    tidy             long path: true (default) | false. true: text, segments, srt and vtt are made from the segments
+                     after longform.tidy(): (1) each segment's start and end limited to its own window (a piece shorter
+                     than 30 s can name a time after its end); (2) of two neighbouring segments from different windows
+                     whose times overlap, one from a recovery piece (S / F), the recovery segment is dropped when its
+                     whole normalised text (ja characters, en words) repeats the end of the segment before it (or the
+                     start of the one after it): the same audio decoded twice; nothing else is removed and no text is
+                     edited; (3) the segments in time order, the remaining overlaps trimmed (a segment starts where the
+                     one before it ends, or the one before it ends where it starts). Decoding, windows (windows_detail)
+                     and every token id are the same either way; false = the segments as decoded (responses before
+                     this field, for comparisons). server.tidy = {"on"} plus, when on, the counts "clamped" (segments
+                     changed by 1), "dropped" (2), "trimmed" (segments changed by 3; "split" / "point": the two rare
+                     cases of 3 in longform.tidy, included in trimmed); the request log line (LONG ...) ends with
+                     tidy=clamped/dropped/trimmed when one of them is non-zero. The utterance path ignores the field
     batch_size, beam_size   accepted and ignored (listed in server.ignored of verbose_json)
-  GET /health      {"status": starting | ok | stopping | failed, "languages", "default_language", "in_flight"
+  GET /v1/models   {"object": "list", "data": [{"id": "whisper-large-v3-turbo", "object": "model", "created", "owned_by":
+                    "local"}]};  GET /v1/models/whisper-large-v3-turbo: that object; another id -> 404
+  GET /health      {"status": starting | ok | stopping | failed, "languages", "default_language", "language_detection"
+                    (false), "in_flight"
                     (waiting + running + long jobs), "waiting", "running", "served", "errors" {status: count},
                     "uptime_s", "startup" {phase: s}, "long" {active, served, cancelled, failed (5xx), rejected (4xx), audio_s,
                     ts_rules (card | host), ts_undecided (timestamp-mode tokens the host decided)},
-                    "prep" {state, pid, starts}}; HTTP 200 when ok, 503 otherwise
+                    "prep" {state, pid, starts}, "stream" {mode, active, started, kept, restarted {reason: n},
+                    not_started {reason: n}}, "utterance_vad" {mode, consulted, empty (empty answers), kept (speech
+                    found: the card's answer), failed_open {helper | vad | timeout: n}, not_consulted (phrase: not a
+                    stock phrase), not_requested (vad_filter=false)}}; HTTP 200 when ok, 503 otherwise. The request log
+                    line of an utterance ends with vad=speech | EMPTY | failopen (consulted) | skip (not consulted) |
+                    off (vad_filter=false or --utterance-vad off).
   Errors: {"error": {"message", "type", "param", "code"}} with status 400 / 401 / 404 / 405 / 413 / 415 / 500 / 503.
   The fallback's sampling seed is derived from the uploaded bytes (the batch tool seeds by file name).
 
@@ -71,6 +123,22 @@ decodes short audio (thread pool, no ttnn) and waits. SIGTERM / SIGINT: no new r
 requests and long jobs in progress get 503, the running item finishes, ttnn.close_mesh_device, the helper is ended,
 exit 0. A pipeline exception answers 500 and stops the server (exit 1): the card state is then unknown. If the
 helper dies, its jobs answer 500 and it is started again.
+
+Upload streamed into processing (--stream-upload on): a file part that reaches STREAM_MIN bytes (an Ogg Opus file:
+once its complete pages hold more than 31 s of audio) is written into a memfd as it arrives (no copy of the body in
+this process). When the request so far (fields received before the file plus the server defaults) would go to the long
+path and the file is a PCM WAV whose header gives more than 31 s or an Ogg Opus file whose pages so far hold more than
+31 s (either: or mode=long), a speculative long job starts at once: the helper decodes the growing memfd (it blocks when it is ahead of
+the upload; prep_helper.py "Growing input"), the VAD runs and the card decodes windows while the body is still
+arriving. When the body is complete the request is checked exactly as without streaming; the speculative job is kept
+only if that leads to the long path (short_s 0, not utterance-only) with the same language and parameters and the
+helper confirms ("verified") that the complete file decodes exactly as streamed. Otherwise (a later form field, an
+error, other routing, another format, a header the complete file contradicts, an error or a helper restart before
+that point) the speculative job is cancelled and the request is processed from the complete upload as without
+streaming: the response is the same either way, only the timing differs. Formats other than PCM WAV and Ogg Opus
+are not streamed (FFmpeg asks for the file size when it opens a file); they only skip the copies. Ogg Opus is read by
+FFmpeg as a stream; the helper accepts the result only if the complete file is a clean sequence of pages of one Opus
+stream, the case in which FFmpeg's demuxer gives the same packets whether it can seek or not (decode_fast "Streaming").
 
 Warm-up (no request pays compile or capture time): per language, one synthetic utterance per front-end length class
 (FE_SHORT buckets 768 .. 2560 frames and the full 3000), twice; in between, per language one utterance through the
@@ -95,7 +163,20 @@ LANGS = ("ja", "en")                           # construction order as `sram_whi
 KEEP = {"ja": "keep_ja_100.json", "en": "keep_en_script.json"}
 LANG_NAME = {"ja": "japanese", "en": "english"}
 SR, MAX_S = 16000, 30.0
+# file bytes before an upload goes to a memfd and a speculative long job may start. 4 MB arrive in 0.034 s at 1 GbE
+# (0.34 s at 100 Mb/s), so starting there loses little; utterance uploads stay below it and keep the in-memory path
+# (30 s of 16 kHz mono s16 WAV is 0.96 MB; larger 30-s WAVs, e.g. 5.8 MB at 48 kHz stereo, are kept from
+# speculation by their header's duration under mode=auto)
+STREAM_MIN = 4 << 20
+STREAM_NOTIFY = 256 << 10     # tell the helper about new upload bytes at least every this many bytes
+STREAM_NOTIFY_OGG = 32 << 10  # (Ogg Opus: 32 kB are about 8 s of audio at 32 kbit/s)
+SPEC_MIN_S = MAX_S + 1.0      # mode=auto: speculate only on WAV headers that declare more audio than this
 MODES = ("auto", "utterance", "long")
+MODEL_ID = "whisper-large-v3-turbo"
+# utterance VAD (--utterance-vad): how long the answer waits for the helper's verdict once the card is done. A safety
+# net only (the helper needs about 4 - 17 ms for 2 - 30 s of audio); when it fires the card's answer is returned
+# (fail open, counted in /health utterance_vad.failed_open.timeout)
+UTT_VAD_WAIT_S = 5.0
 IGNORED = ("batch_size", "beam_size")
 
 
@@ -114,12 +195,118 @@ class AudioError(Exception):
         self.status = status
 
 
+class MemUpload:
+    """an uploaded file in a memfd (written as it arrives; --stream-upload): used where the bytes were used"""
+
+    def __init__(self, head):
+        self.fd = os.memfd_create("asr-upload", os.MFD_CLOEXEC)
+        self.n = 0
+        self.write(head)
+
+    def write(self, b):
+        # explicit offsets: the helper's copy of the fd shares the file offset (it seeks)
+        mv, off = memoryview(b), 0
+        while off < len(mv):
+            off += os.pwrite(self.fd, mv[off:], self.n + off)
+        self.n += len(mv)
+
+    def __len__(self):
+        return self.n
+
+    def head(self, n):
+        return os.pread(self.fd, n, 0)
+
+    def reader(self):
+        # an open file description of its own (its own offset: the helper's jobs read the same memfd)
+        return open(f"/proc/self/fd/{self.fd}", "rb")
+
+    def key(self):
+        if self.n == 0:
+            return f"{zlib.crc32(b''):08x}0"
+        with mmap.mmap(self.fd, self.n, prot=mmap.PROT_READ) as mm:
+            return f"{zlib.crc32(mm):08x}{self.n:x}"
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+
+def is_stock_phrase(text, lang):
+    """--utterance-vad phrase: the pipeline's own stock-phrase test (the list and normalisation of the guard)"""
+    import sram_whisper as SW                                 # (imported at start-up, before the signal handlers)
+    return SW._norm_phrase(text) in SW.STOCK_PHRASES.get(lang, ())
+
+
+def upload_key(data):
+    """seeds the fallback's sampling, deterministic per upload"""
+    return data.key() if isinstance(data, MemUpload) else f"{zlib.crc32(data):08x}{len(data):x}"
+
+
+def wav_hint(head):
+    """(byte rate, data offset, declared data size or None) of a RIFF/WAVE header, or None (a hint for starting a
+    speculative job; the helper decides what it can stream)"""
+    if len(head) < 12 or head[:4] != b"RIFF" or head[8:12] != b"WAVE":
+        return None
+    p, rate = 12, None
+    while p + 8 <= len(head):
+        tag, size = head[p:p + 4], int.from_bytes(head[p + 4:p + 8], "little")
+        if tag == b"fmt " and p + 20 <= len(head):
+            rate = int.from_bytes(head[p + 16:p + 20], "little")
+        if tag == b"data":
+            return (rate, p + 8, None if size in (0, 0xFFFFFFFF) else size) if rate else None
+        p += 8 + size + (size & 1)
+    return None
+
+
+class OggHint:
+    """the page headers of an Ogg upload as it arrives (a hint for starting a speculative job, as wav_hint; the helper
+    checks every page): Opus pre-skip from the first page and the granule position of the last complete page.
+    feed(read, n): read(off, k) -> bytes, n = bytes so far; only new pages are parsed."""
+
+    def __init__(self):
+        self.off, self.pre_skip, self.granule, self.bad = 0, None, -1, False
+
+    def feed(self, read, n):
+        while not self.bad:
+            p = self.off
+            if p + 27 > n:
+                return
+            h = read(p, 27)
+            if h[:4] != b"OggS" or h[4] != 0:
+                self.bad = True
+                return
+            ns = h[26]
+            if p + 27 + ns > n:
+                return
+            size = 27 + ns + sum(read(p + 27, ns))
+            if p + size > n:
+                return
+            if self.pre_skip is None:
+                b = read(p + 27 + ns, 19)
+                if not h[5] & 2 or len(b) < 19 or b[:8] != b"OpusHead":
+                    self.bad = True
+                    return
+                self.pre_skip = int.from_bytes(b[10:12], "little")
+            g = int.from_bytes(h[6:14], "little", signed=True)
+            if g != -1:
+                self.granule = g
+            self.off = p + size
+
+    def audio_s(self):
+        """seconds of audio the pages so far declare (0 when none / not Ogg Opus)"""
+        if self.bad or self.pre_skip is None or self.granule < 0:
+            return 0.0
+        return max(0, self.granule - self.pre_skip) / 48000
+
+
 def decode_audio(data, min_s, max_s=MAX_S):
-    """bytes -> (float32 mono 16 kHz samples, duration s, input rate, channels). Raises AudioError."""
+    """bytes | MemUpload -> (float32 mono 16 kHz samples, duration s, input rate, channels). Raises AudioError."""
     if not data:
         raise AudioError(400, "the uploaded file is empty")
+    src = data.reader() if isinstance(data, MemUpload) else io.BytesIO(data)
     try:
-        with sf.SoundFile(io.BytesIO(data)) as f:
+        with sf.SoundFile(src) as f:
             sr, ch = f.samplerate, f.channels
             if sr < 1000:
                 raise AudioError(400, f"unsupported sample rate {sr} Hz")
@@ -130,6 +317,8 @@ def decode_audio(data, min_s, max_s=MAX_S):
     except Exception as e:  # noqa  (libsndfile: unknown / damaged format)
         raise AudioError(415, "could not decode the audio file (accepted: what libsndfile reads, e.g. WAV, FLAC, OGG "
                               f"Vorbis / Opus, MP3): {str(e)[:120]}")
+    finally:
+        src.close()
     dur = len(x) / sr
     if dur > max_s:
         raise AudioError(413, f"audio longer than the limit of {max_s:.1f} s for the utterance path (mode=utterance)")
@@ -143,6 +332,8 @@ def decode_audio(data, min_s, max_s=MAX_S):
     a = np.ascontiguousarray(a, dtype=np.float32)
     if sr != SR:
         a = np.ascontiguousarray(soxr.resample(a, sr, SR), dtype=np.float32)[:int(max_s * SR)]
+    if len(a) and (a.max() > 1.0 or a.min() < -1.0):    # limited to full scale, as on the long path (prep_helper)
+        a = np.clip(a, -1.0, 1.0)
     return a, dur, sr, ch
 
 
@@ -200,6 +391,29 @@ class Cancelled(Exception):
     pass
 
 
+class _Req:
+    """a request's upload streaming state"""
+
+    def __init__(self):
+        self.t0m = None
+        self.up = None                                       # MemUpload
+        self.spec = None                                     # its speculative LongJob (not yet kept)
+        self.spec_done = False                               # decided whether to start one
+        self.fed = 0                                         # upload bytes announced to the helper
+        self.ogg = None                                      # OggHint of an upload that starts with an Ogg page
+        self.why = "other"                                   # why the speculative job is dropped if the request ends
+        self.restart = None                                  # why it was dropped
+
+
+class SpecRestart(Exception):
+    """a speculative job cannot be kept: the request is processed from the complete upload"""
+
+
+def _quiet(fut):
+    if not fut.cancelled():
+        fut.exception()
+
+
 class PcmMap:
     """Read-only view of the helper's PCM memfd (float32 16 kHz mono; it grows while the helper decodes)."""
 
@@ -215,10 +429,17 @@ class PcmMap:
 
     def close(self):
         self.a = self.mm = None
-        try:
-            os.close(self.fd)
-        except OSError:
-            pass
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def close_later(self):
+        """close() in a thread: the last reference to a large memfd frees its pages then (2026-12-15: 34 ms for 74 min
+        of audio), which must not hold up the response on the event loop"""
+        threading.Thread(target=self.close, daemon=True, name="pcm-close").start()
 
 
 class LongJob:
@@ -245,12 +466,23 @@ class LongJob:
         self.n_regions = 0
         self.early = []                                      # regions that arrived before the seeker exists
         self.closed = False                                  # the helper's VAD is done
+        self.spec = self.adopted = False                     # speculative (upload still arriving) / kept by the request
+        self.spec_reason = None                              # why the helper ended a speculative job
+        self.restarted = None                                # (a job that replaced a speculative one: why)
+        self.pcm_closed = False
+        self.fut.add_done_callback(_quiet)
+        self.route.add_done_callback(_quiet)
 
     # ---- helper events (reader thread) --------------------------------------------------------------------------
     def on_event(self, ev, fd):
         k, sched = ev["ev"], self.srv.worker.sched
         now = time.monotonic()
         if k == "pcm":
+            with sched.cv:
+                late = self.pcm_closed
+            if late:                                         # the request has ended already
+                os.close(fd)
+                return
             self.pcm = PcmMap(fd)
             self.info = dict(input_rate=ev.get("in_rate"), input_channels=ev.get("in_channels"), codec=ev.get("codec"))
             self.t["pcm"] = now
@@ -275,6 +507,7 @@ class LongJob:
                 sched.cv.notify_all()
         elif k == "decoded":
             self.n, self.t["decoded"], self.decode_s = ev["n"], ev["t"], ev["decode_s"]
+            self.info["clipped"] = ev.get("clipped")
         elif k == "done":
             with sched.cv:
                 self.vad_stats = {x: ev.get(x) for x in ("check", "agc_cpu_s", "vad_cpu_s", "rnn_cpu_s", "scan_cpu_s",
@@ -286,13 +519,19 @@ class LongJob:
                     self.seeker.close()
                 self.finish_if_done()
                 sched.cv.notify_all()
-        elif k == "error":
+        elif k == "verified":
+            self.t["verified"] = ev.get("t", now)
+        elif k in ("error", "spec_fail"):
             e = AudioError(int(ev.get("status", 500)), ev.get("message", "prep helper error"))
-            self.loop.call_soon_threadsafe(_resolve, self.route, None, e)
             with sched.cv:
+                if k == "spec_fail" or (self.spec and not self.adopted):
+                    # not this request's answer: the complete upload is processed again
+                    self.spec_reason = ev.get("reason") if k == "spec_fail" else f"helper error {e.status}"
+                    e = SpecRestart(self.spec_reason)
                 self.error = e
                 self.finish_if_done()
                 sched.cv.notify_all()
+            self.loop.call_soon_threadsafe(_resolve, self.route, None, e)
 
     def start_windows(self, worker):
         """switch from routing to decoding: the seeker gets the regions that arrived so far (under Sched.cv)."""
@@ -330,6 +569,23 @@ class LongJob:
     def _resolve(self):
         exc = self.error if self.error is not None else (Cancelled() if self.cancelled else None)
         self.loop.call_soon_threadsafe(_resolve, self.fut, None, exc)
+
+    def release(self):
+        """(loop) the request is done with this job: cancel it if it still runs; the PCM map is closed once no window
+        of it is on the card"""
+        sched = self.srv.worker.sched
+        with sched.cv:
+            if not self.finished:
+                self.cancelled = True
+                self.finish_if_done()
+                sched.cv.notify_all()
+            self.pcm_closed = True
+            busy = self.seeker is not None and self.seeker.pending is not None
+        _resolve(self.route, None, Cancelled())
+        if busy:
+            self.fut.add_done_callback(lambda _: self.pcm is not None and self.pcm.close_later())
+        elif self.pcm is not None:
+            self.pcm.close_later()
 
 
 class Sched:
@@ -632,6 +888,12 @@ class Server:
         self.prep = None
         self.prep_state = "off"
         self.prep_starts = []
+        self.stream = collections.Counter()                 # speculative jobs: started, kept
+        self.stream_restarted = collections.Counter()       # reason -> speculative jobs cancelled
+        self.stream_skipped = collections.Counter()         # reason -> large uploads without a speculative job
+        self.uvad = collections.Counter()                   # utterance VAD: consulted, kept, empty, skip, off (vad_filter=false)
+        self.uvad_failed = collections.Counter()            # reason -> answers returned without a verdict (fail open)
+        self.uvad_ids = itertools.count(1)
 
     # ---- the prep helper ----
     def start_prep(self):
@@ -644,7 +906,8 @@ class Server:
                 "(create it with tools/make_prep_env.sh)")
             return
         self.prep_state = "starting"
-        c = PrepClient(py, script, ["--vad-threads", str(a.vad_threads)], log=log, on_exit=self._prep_exit)
+        c = PrepClient(py, script, ["--vad-threads", str(a.vad_threads), "--opus-workers", str(a.opus_workers)],
+                       log=log, on_exit=self._prep_exit)
         try:
             info = c.start()
         except Exception as e:  # noqa
@@ -709,18 +972,36 @@ class Server:
     async def health(self, request):
         w = self.worker
         waiting = w.q.qsize()
-        la = sum(1 for j in self.long_jobs if not j.finished)
-        body = dict(status=self.state, languages=list(LANGS), default_language=self.args.language,
+        la = self._active_long()
+        body = dict(status=self.state, languages=list(LANGS), default_language=self.args.language, language_detection=False,
                     in_flight=waiting + w.running + la, waiting=waiting, running=w.running, served=self.served,
                     errors=dict(self.errors), uptime_s=round(time.time() - self.t_start, 1), startup=w.startup,
-                    model="whisper-large-v3-turbo", default_mode=self.args.default_mode,
+                    model=MODEL_ID, default_mode=self.args.default_mode,
                     long=dict(active=la, served=self.long["served"], cancelled=self.long["cancelled"],
                               failed=self.long["failed"], rejected=self.long["rejected"],
                               audio_s=round(self.long["audio_s"], 1),
                               ts_rules=getattr(w.w, "ts_mode", None), ts_undecided=getattr(w.w, "ts_undecided", 0)),
                     prep=dict(state=self.prep_state, pid=self.prep.proc.pid if self.prep and self.prep.alive else None,
-                              starts=len(self.prep_starts)))
+                              starts=len(self.prep_starts)),
+                    stream=dict(mode=self.args.stream_upload,
+                                active=sum(1 for j in self.long_jobs if j.spec and not j.adopted and not j.finished),
+                                started=self.stream["started"], kept=self.stream["kept"],
+                                restarted=dict(self.stream_restarted), not_started=dict(self.stream_skipped)),
+                    utterance_vad=dict(mode=self.args.utterance_vad, consulted=self.uvad["consulted"],
+                                       empty=self.uvad["empty"], kept=self.uvad["kept"], failed_open=dict(self.uvad_failed),
+                                       not_consulted=self.uvad["skip"], not_requested=self.uvad["off"]))
         return web.json_response(body, status=200 if self.state == "ok" else 503)
+
+    async def models(self, request):
+        """GET /v1/models[/{model}] (OpenAI's model list / model object; same key rule as /v1/audio/transcriptions)"""
+        obj = dict(id=MODEL_ID, object="model", created=int(self.t_start), owned_by="local")
+        mid = request.match_info.get("model")
+        if mid is None:
+            return web.json_response(dict(object="list", data=[obj]))
+        if mid != MODEL_ID:
+            return self._fail(time.perf_counter(), 404, f"model {mid[:60]!r} not found (available: {MODEL_ID})",
+                              param="model")
+        return web.json_response(obj)
 
     @web.middleware
     async def middleware(self, request, handler):
@@ -737,9 +1018,23 @@ class Server:
             self.errors[str(e.status)] += 1
             return err(e.status, e.reason, "invalid_request_error" if e.status < 500 else "server_error")
 
+    def _active_long(self):
+        """long jobs in progress as the limit counts them (speculative jobs not yet kept by their request: no)"""
+        return sum(1 for j in self.long_jobs if not j.finished and not (j.spec and not j.adopted))
+
     async def transcriptions(self, request):
+        ctx = _Req()
+        try:
+            return await self._transcriptions(request, ctx)
+        finally:
+            if ctx.spec is not None:
+                self._spec_drop(ctx, ctx.why)
+            if ctx.up is not None:
+                ctx.up.close()
+
+    async def _transcriptions(self, request, ctx):
         t0 = time.perf_counter()
-        t0m = time.monotonic()
+        t0m = ctx.t0m = time.monotonic()
         a = self.args
         if self.state != "ok":
             return self._fail(t0, 503, f"server {self.state}", typ="service_unavailable")
@@ -748,6 +1043,8 @@ class Server:
         if request.content_length is not None and request.content_length > self.limit + 65536:
             return self._fail(t0, 413, f"upload larger than the limit of {a.max_upload_mb:g} MB")
         fields, data, fname = {}, None, None
+        stream = a.stream_upload == "on"
+        ctx.why = "upload"
         try:
             reader = await request.multipart()
             while True:
@@ -759,15 +1056,35 @@ class Server:
                 if part.name == "file":
                     if data is not None:
                         return self._fail(t0, 400, "more than one file", param="file")
-                    buf = bytearray()
+                    buf, up = bytearray(), None
                     while True:
                         chunk = await part.read_chunk(1 << 20)
                         if not chunk:
                             break
-                        buf += chunk
-                        if len(buf) > self.limit:
+                        if up is None:
+                            buf += chunk
+                            n = len(buf)
+                        else:
+                            up.write(chunk)
+                            n = up.n
+                        if n > self.limit:
                             return self._fail(t0, 413, f"upload larger than the limit of {a.max_upload_mb:g} MB", param="file")
-                    data, fname = bytes(buf), part.filename
+                        if stream and up is None and (n >= STREAM_MIN or self._ogg_early(ctx, buf)):
+                            try:
+                                up = ctx.up = MemUpload(buf)
+                                buf = None
+                            except OSError as e:                # (no memfd: this upload stays in memory)
+                                log(f"WARN upload memfd: {e}")
+                                stream = False
+                        if up is not None:
+                            self._spec_progress(ctx, fields, up)
+                    if up is None:
+                        data = bytes(buf)
+                    else:
+                        data = up
+                        if ctx.spec is not None:
+                            self.prep.feed(ctx.spec.id, up.n, end=True)
+                    fname = part.filename
                 else:
                     v = await part.read(decode=True)
                     if len(v) > 65536:
@@ -775,6 +1092,7 @@ class Server:
                     fields.setdefault(part.name, []).append(v.decode("utf-8", "replace").strip())
         except Exception as e:  # noqa  (client went away mid-upload, malformed body)
             return self._fail(t0, 400, f"could not read the request body ({type(e).__name__})")
+        ctx.why = "request"
         t_body = time.perf_counter()
         get = lambda k: (fields.get(k) or [None])[-1]
         fmt = get("response_format") or "json"
@@ -805,6 +1123,7 @@ class Server:
             vad = form_bool(get("vad_filter") or "true", "vad_filter")
             agc = form_bool(get("vad_agc") or "true", "vad_agc")
             seq = form_bool(get("vad_sequential") or "false", "vad_sequential")
+            tidy = form_bool(get("tidy") or "true", "tidy")
             if form_bool(get("condition_on_previous_text") or "false", "condition_on_previous_text"):
                 return self._fail(t0, 400, "condition_on_previous_text=true is not supported (each window is decoded "
                                            "without the previous text)", lang, param="condition_on_previous_text")
@@ -822,44 +1141,238 @@ class Server:
             recover = parse_recover(get("gap_fill"), a.gap_fill)
         except ValueError as e:
             return self._fail(t0, 400, str(e)[:200], lang, param="gap_fill")
-        opts = dict(vad=vad, agc=agc, threshold=thr, sequential=seq, ignored=ignored, recover=recover)
+        opts = dict(vad=vad, agc=agc, threshold=thr, sequential=seq, ignored=ignored, recover=recover, tidy=tidy)
+        ctx.why = "route"
         if mode == "long":
-            return await self._long(request, t0, t0m, t_body, data, fname, lang, fmt, opts, short_s=0.0)
+            return await self._long(request, t0, t0m, t_body, data, fname, lang, fmt, opts, short_s=0.0, ctx=ctx)
         try:
             audio, dur, in_sr, in_ch = await self.loop.run_in_executor(self.pool, decode_audio, data, a.min_seconds)
         except AudioError as e:
             if e.status == 413 and mode == "auto":
-                return await self._long(request, t0, t0m, t_body, data, fname, lang, fmt, opts, short_s=0.0)
+                return await self._long(request, t0, t0m, t_body, data, fname, lang, fmt, opts, short_s=0.0, ctx=ctx)
             if e.status == 415 and self.prep is not None and self.prep.alive:
                 # libsndfile cannot read it: the helper decodes it (PyAV); <= 30 s comes back for the utterance path
                 return await self._long(request, t0, t0m, t_body, data, fname, lang, fmt, opts, short_s=MAX_S,
-                                        utterance_only=(mode == "utterance"))
+                                        utterance_only=(mode == "utterance"), ctx=ctx)
             return self._fail(t0, e.status, str(e), lang, param="file")
-        return await self._utterance(t0, t_body, data, fname, lang, fmt, audio, dur, in_sr, in_ch)
+        return await self._utterance(t0, t_body, data, fname, lang, fmt, audio, dur, in_sr, in_ch, opts)
 
-    async def _utterance(self, t0, t_body, data, fname, lang, fmt, audio, dur, in_sr, in_ch):
+    # ---- speculative long jobs (--stream-upload) ----
+    def _spec_opts(self, fields):
+        """(mode, lang, long-path options) that the fields received so far (and the defaults) give, or None"""
+        a = self.args
+        get = lambda k: (fields.get(k) or [None])[-1]
+        try:
+            lang = get("language") or a.language
+            mode = get("mode") or a.default_mode
+            if lang not in LANGS or mode not in ("auto", "long"):
+                return None
+            vad = form_bool(get("vad_filter") or "true", "vad_filter")
+            agc = form_bool(get("vad_agc") or "true", "vad_agc")
+            seq = form_bool(get("vad_sequential") or "false", "vad_sequential")
+            thr = float(get("vad_threshold") or 0.35)
+            if not 0.0 < thr < 1.0:
+                return None
+            recover = parse_recover(get("gap_fill"), a.gap_fill)
+        except ValueError:
+            return None
+        return mode, lang, dict(vad=vad, agc=agc, threshold=thr, sequential=seq, recover=recover)
+
+    def _ogg_early(self, ctx, buf):
+        """(loop) an upload still in memory that is Ogg Opus with more than SPEC_MIN_S of audio in its pages so far
+        goes to a memfd at once (a 32 kbit/s file reaches STREAM_MIN only after about 17 min of audio)"""
+        if ctx.ogg is None:
+            if len(buf) < 4 or buf[:4] != b"OggS":
+                return False
+            ctx.ogg = OggHint()
+        ctx.ogg.feed(lambda o, k: bytes(buf[o:o + k]), len(buf))
+        return ctx.ogg.audio_s() > SPEC_MIN_S
+
+    def _spec_progress(self, ctx, fields, up):
+        """(loop) the file part of a request has grown (up.n bytes in its memfd): start a speculative job or tell the
+        running one about the new bytes"""
+        if ctx.spec is not None:
+            if up.n - ctx.fed >= (STREAM_NOTIFY_OGG if ctx.ogg is not None else STREAM_NOTIFY):
+                self.prep.feed(ctx.spec.id, up.n)
+                ctx.fed = up.n
+            return
+        if ctx.spec_done:
+            return
+        a = self.args
+        why = None
+        o = self._spec_opts(fields)
+        w = wav_hint(up.head(1 << 16))
+        og = None
+        if w is None:
+            if ctx.ogg is None and up.head(4) == b"OggS":
+                ctx.ogg = OggHint()
+            if ctx.ogg is not None:
+                ctx.ogg.feed(lambda o, k: os.pread(up.fd, k, o), up.n)
+                og = None if ctx.ogg.bad or ctx.ogg.pre_skip is None else ctx.ogg.audio_s()
+        if self.state != "ok" or self.prep is None or not self.prep.alive:
+            why = "prep"
+        elif o is None:
+            why = "fields"
+        elif w is None and og is None:
+            why = "format"
+        elif w is None:
+            if o[0] == "auto" and og <= SPEC_MIN_S:
+                return                                          # (decide when more pages have arrived)
+        elif o[0] == "auto":
+            rate, off, size = w
+            if size is not None and size / max(rate, 1) <= SPEC_MIN_S:
+                why = "short"
+            elif size is None and (up.n - off) / max(rate, 1) <= SPEC_MIN_S:
+                return                                          # (unknown length: decide when more has arrived)
+        if why is None and sum(1 for j in self.long_jobs if not j.finished) >= a.max_long_jobs:
+            why = "busy"
+        ctx.spec_done = True
+        if why is not None:
+            self.stream_skipped[why] += 1
+            return
+        _, lang, opts = o
+        params = dict(vad=opts["vad"], agc=opts["agc"], threshold=opts["threshold"], sequential=opts["sequential"],
+                      short_s=0.0, max_s=a.max_audio_s, min_s=a.min_seconds, verify=a.vad_verify)
+        lj = LongJob(self, lang, opts["vad"], self.loop, ctx.t0m, params, recover=opts["recover"])
+        lj.spec = True
+        self.long_jobs.add(lj)
+        try:
+            self.prep.submit_fd(lj.id, up.fd, up.n, params, lj.on_event, grow=True)
+        except PrepError:
+            self.long_jobs.discard(lj)
+            self.stream_skipped["prep"] += 1
+            return
+        lj.t["submitted"] = time.monotonic()
+        ctx.spec, ctx.fed = lj, up.n
+        self.stream["started"] += 1
+        asyncio.ensure_future(self._spec_windows(lj))
+
+    async def _spec_windows(self, lj):
+        """a speculative job's windows go to the card as soon as the helper has routed it (as _long would do)"""
+        try:
+            r = await lj.route
+        except Exception:  # noqa  (the request handles it)
+            return
+        if r[0] != "long":
+            return
+        with self.worker.sched.cv:
+            if lj.seeker is None and not lj.cancelled and lj.error is None:
+                lj.start_windows(self.worker)
+        if self.state == "ok" and not lj.registered and not lj.cancelled and lj.seeker is not None:
+            self.worker.sched.add_long(lj)
+
+    def _spec_drop(self, ctx, why):
+        """(loop) the request does not keep its speculative job"""
+        lj, ctx.spec = ctx.spec, None
+        self.long_jobs.discard(lj)
+        if self.prep is not None:
+            self.prep.cancel(lj.id)
+        lj.release()
+        reason = f"helper:{lj.spec_reason}" if lj.spec_reason else why
+        self.stream_restarted[reason] += 1
+        ctx.restart = reason
+
+    def _uvad_start(self, audio, opts):
+        """(loop) utterance VAD: send the samples the card got to the helper (prep_helper "vad" op). Returns
+        (job id, future of its event) or (None, fail-open reason)."""
+        p = self.prep
+        if p is None or not p.alive:
+            return None, f"helper {self.prep_state}"
+        jid = f"u{next(self.uvad_ids)}"
+        fut = self.loop.create_future()
+        fut.add_done_callback(_quiet)
+        loop = self.loop
+
+        def handler(ev, fd):                                  # (helper reader thread)
+            if fd is not None:
+                os.close(fd)
+            loop.call_soon_threadsafe(_resolve, fut, ev, None)
+        try:
+            fd = os.memfd_create("asr-utt-vad", os.MFD_CLOEXEC)
+            try:
+                b, off = memoryview(audio).cast("B"), 0
+                while off < len(b):
+                    off += os.pwrite(fd, b[off:], off)
+                p.vad(jid, fd, len(audio), dict(threshold=opts["threshold"], agc=opts["agc"]), handler)
+            finally:
+                os.close(fd)
+        except (OSError, PrepError) as e:
+            return None, f"submit: {str(e)[:80]}"
+        return jid, fut
+
+    async def _uvad_verdict(self, uv):
+        """(loop) wait for the utterance VAD's event (at most UTT_VAD_WAIT_S once the card is done): server.vad dict
+        with speech true / false, or null and the reason (fail open: the card's answer stands; counted)"""
+        jid, fut = uv
+        t = time.perf_counter()
+        out = dict(mode=self.args.utterance_vad, filter=True, consulted=True, speech=None, regions=None)
+        kind = None                                           # fail-open class: helper | timeout | vad
+        if jid is None:
+            kind, out["reason"] = "helper", fut
+        else:
+            try:
+                ev = await asyncio.wait_for(asyncio.shield(fut), UTT_VAD_WAIT_S)
+            except asyncio.TimeoutError:
+                if self.prep is not None:
+                    self.prep.cancel(jid)
+                ev = None
+            if ev is None:
+                kind, out["reason"] = "timeout", f"no verdict within {UTT_VAD_WAIT_S:g} s after the card"
+            elif ev.get("ev") == "error":                     # (the helper exited)
+                kind, out["reason"] = "helper", f"helper: {str(ev.get('message', ''))[:100]}"
+            elif ev.get("error") is not None:
+                kind, out["reason"] = "vad", f"vad: {ev['error']}"
+            else:
+                out.update(speech=ev["regions"] > 0, regions=ev["regions"], speech_s=ev.get("speech_s"),
+                           max_prob=ev.get("max_prob"), ms=ev.get("ms"))
+        out["wait_ms"] = round((time.perf_counter() - t) * 1e3, 3)   # (after the card was done)
+        self.uvad["consulted"] += 1
+        if kind is not None:
+            self.uvad_failed[kind] += 1
+        else:
+            self.uvad["kept" if out["speech"] else "empty"] += 1
+        return out
+
+    async def _utterance(self, t0, t_body, data, fname, lang, fmt, audio, dur, in_sr, in_ch, opts):
         a = self.args
         t_dec = time.perf_counter()
         if self.state != "ok":
             return self._fail(t0, 503, f"server {self.state}", lang, dur, typ="service_unavailable")
         if self.worker.q.qsize() >= a.max_queue:
             return self._fail(t0, 503, "too many requests waiting", lang, dur, typ="service_unavailable")
-        key = f"{zlib.crc32(data):08x}{len(data):x}"          # seeds the fallback's sampling, deterministic per upload
+        key = upload_key(data)                                # seeds the fallback's sampling, deterministic per upload
         fut = self.loop.create_future()
         self.worker.q.put(Job(audio, lang, key, fut, self.loop))
+        # the VAD decides only whether the card's answer is kept (the samples go to the card unchanged). all: it runs
+        # in the helper while the card decodes; phrase: only for a stock-phrase answer, once the card is done
+        mode = a.utterance_vad if opts["vad"] else "off"
+        uv = self._uvad_start(audio, opts) if mode == "all" else None
         try:
             text, ids, m, queue_ms, worker_ms = await fut
         except ShutdownError:
             return self._fail(t0, 503, "server stopping", lang, dur, typ="service_unavailable")
         except Exception as e:  # noqa
             return self._fail(t0, 500, f"pipeline error: {type(e).__name__}", lang, dur, typ="server_error")
+        if mode == "phrase" and is_stock_phrase(text, lang):
+            uv = self._uvad_start(audio, opts)
+        if uv is not None:
+            vinfo = await self._uvad_verdict(uv)
+        else:
+            if mode == "phrase":
+                self.uvad["skip"] += 1
+            elif not opts["vad"]:
+                self.uvad["off"] += 1
+            vinfo = dict(mode=a.utterance_vad, filter=opts["vad"], consulted=False, speech=None)
+        empty = vinfo["speech"] is False
+        if empty:                                             # no speech region: the empty answer
+            text, ids = "", []
         t_done = time.perf_counter()
         if fmt == "text":
             resp = web.Response(text=text + "\n", content_type="text/plain", charset="utf-8")
         elif fmt == "json":
             resp = web.json_response({"text": text}, dumps=lambda o: json.dumps(o, ensure_ascii=False))
         elif fmt in ("srt", "vtt"):
-            resp = self._subs([dict(start=0.0, end=dur, text=text)], fmt)
+            resp = self._subs([] if empty else [dict(start=0.0, end=dur, text=text)], fmt)
         else:
             metrics = {k: v for k, v in m.items() if isinstance(v, (int, float, bool, type(None))) or k == "guard_used"
                        or (k == "rewind_at")}
@@ -869,14 +1382,17 @@ class Server:
                        worker_ms=worker_ms, handler_ms=(time.perf_counter() - t0) * 1e3, input_rate=in_sr,
                        input_channels=in_ch, **metrics)
             srv = {k: (round(v, 3) if isinstance(v, float) else v) for k, v in srv.items()}
+            srv["vad"] = vinfo
+            segs = [dict(id=0, seek=0, start=0.0, end=round(dur, 3), text=text, tokens=ids,
+                         temperature=m.get("temp", 0.0), compression_ratio=round(m.get("cr", 0.0), 3), window=0)]
             body = dict(task="transcribe", language=LANG_NAME[lang], duration=round(dur, 3), text=text, ids=ids,
-                        segments=[dict(id=0, seek=0, start=0.0, end=round(dur, 3), text=text, tokens=ids,
-                                       temperature=m.get("temp", 0.0), compression_ratio=round(m.get("cr", 0.0), 3))],
-                        server=srv)
+                        segments=[] if empty else segs, server=srv)
             resp = web.json_response(body, dumps=lambda o: json.dumps(o, ensure_ascii=False))
         self.served += 1
         extra = f" file={fname!r} text={text!r}" if a.log_text else ""
-        self._log_req(lang, dur, 200, t0, queue_ms, extra + f" wall_ms={m['wall_ms']:.1f}")
+        vtag = ("skip" if mode == "phrase" else "off") if uv is None else \
+            "failopen" if vinfo["speech"] is None else "EMPTY" if empty else "speech"
+        self._log_req(lang, dur, 200, t0, queue_ms, extra + f" wall_ms={m['wall_ms']:.1f} vad={vtag}")
         return resp
 
     @staticmethod
@@ -884,26 +1400,65 @@ class Server:
         return web.Response(text=LF.subtitles(segments, fmt == "vtt"), charset="utf-8",
                             content_type="text/vtt" if fmt == "vtt" else "application/x-subrip")
 
-    async def _long(self, request, t0, t0m, t_body, data, fname, lang, fmt, opts, short_s, utterance_only=False):
+    async def _long(self, request, t0, t0m, t_body, data, fname, lang, fmt, opts, short_s, utterance_only=False,
+                    ctx=None):
         a = self.args
         if self.prep is None or not self.prep.alive:
+            if ctx is not None:
+                ctx.why = "prep"
             return self._fail(t0, 503, f"the prep helper is not available ({self.prep_state}); long audio cannot be "
                                        "processed", lang, typ="service_unavailable")
-        if not utterance_only and sum(1 for j in self.long_jobs if not j.finished) >= a.max_long_jobs:
+        if not utterance_only and self._active_long() >= a.max_long_jobs:
+            if ctx is not None:
+                ctx.why = "busy"
             return self._fail(t0, 503, "too many long jobs in progress", lang, typ="service_unavailable")
         max_s = MAX_S if utterance_only else a.max_audio_s
         params = dict(vad=opts["vad"], agc=opts["agc"], threshold=opts["threshold"], sequential=opts["sequential"],
                       short_s=short_s, max_s=max_s, min_s=a.min_seconds, verify=a.vad_verify)
+        sp = ctx.spec if ctx is not None else None
+        if sp is not None:
+            # the speculative job is kept only if it is exactly the job this request submits now
+            same = (short_s == 0.0 and not utterance_only and sp.lang == lang and sp.params == params
+                    and sp.recover == opts.get("recover"))
+            with self.worker.sched.cv:
+                keep = same and sp.error is None and not sp.cancelled
+                sp.adopted = keep
+            if keep:
+                ctx.spec = None
+                self.stream["kept"] += 1
+                res = await self._long_job(request, t0, t_body, data, fname, lang, fmt, opts, short_s, utterance_only,
+                                           sp, adopted=True)
+                if res is not None:
+                    return res
+                ctx.spec = sp                                  # (the helper did not confirm it: start again)
+                self.stream["kept"] -= 1
+                ctx.why = "helper"
+            else:
+                ctx.why = "helper" if same else "fields" if short_s == 0.0 and not utterance_only else "route"
+            self._spec_drop(ctx, ctx.why)
         lj = LongJob(self, lang, opts["vad"], self.loop, t0m, params, recover=opts.get("recover"))
+        lj.restarted = ctx.restart if ctx is not None else None
+        return await self._long_job(request, t0, t_body, data, fname, lang, fmt, opts, short_s, utterance_only, lj)
+
+    async def _long_job(self, request, t0, t_body, data, fname, lang, fmt, opts, short_s, utterance_only, lj,
+                        adopted=False):
+        """one long job for this request (a new one, or the speculative one it keeps: adopted). None = the kept
+        speculative job turned out not to be exact: the caller starts a new job."""
         self.long_jobs.add(lj)
         try:
-            try:
-                self.prep.submit(lj.id, data, params, lj.on_event)
-            except PrepError as e:
-                return self._fail(t0, 503, str(e), lang, typ="service_unavailable")
-            lj.t["submitted"] = time.monotonic()
+            if not adopted:
+                try:
+                    if isinstance(data, MemUpload):
+                        self.prep.submit_fd(lj.id, data.fd, data.n, lj.params, lj.on_event)
+                    else:
+                        self.prep.submit(lj.id, data, lj.params, lj.on_event)
+                except PrepError as e:
+                    return self._fail(t0, 503, str(e), lang, typ="service_unavailable")
+                lj.t["submitted"] = time.monotonic()
             try:
                 r = await lj.route
+            except SpecRestart:
+                return None
             except AudioError as e:
                 if e.status == 413 and utterance_only:
                     e = AudioError(413, f"audio longer than the limit of {MAX_S:.1f} s for the utterance path (mode=utterance)")
@@ -917,17 +1472,19 @@ class Server:
                 audio = lj.pcm.window(0, r[1])
                 lj.pcm.close()
                 return await self._utterance(t0, t_body, data, fname, lang, fmt, audio, r[1] / SR,
-                                             lj.info.get("input_rate"), lj.info.get("input_channels"))
+                                             lj.info.get("input_rate"), lj.info.get("input_channels"), opts)
             if utterance_only:
                 self.prep.cancel(lj.id)
                 return self._fail(t0, 413, f"audio longer than the limit of {MAX_S:.1f} s for the utterance path "
                                            "(mode=utterance)", lang, param="file")
             with self.worker.sched.cv:
-                lj.start_windows(self.worker)
+                if lj.seeker is None:                          # (a kept speculative job may have its windows)
+                    lj.start_windows(self.worker)
             if self.state != "ok":
                 self.prep.cancel(lj.id)
                 return self._fail(t0, 503, f"server {self.state}", lang, typ="service_unavailable")
-            self.worker.sched.add_long(lj)
+            if not lj.registered:
+                self.worker.sched.add_long(lj)
             # wait, and cancel the job when the client goes away
             while True:
                 done, _ = await asyncio.wait({lj.fut}, timeout=0.25)
@@ -949,6 +1506,8 @@ class Server:
                     return web.Response(status=499)
             try:
                 lj.fut.result()
+            except SpecRestart:
+                return None
             except ShutdownError:
                 self.prep.cancel(lj.id)
                 return self._fail(t0, 503, "server stopping", lang, lj.n and lj.n / SR, typ="service_unavailable")
@@ -964,8 +1523,7 @@ class Server:
             return self._long_response(lj, t0, t_body, fname, lang, fmt, opts)
         finally:
             self.long_jobs.discard(lj)
-            if lj.pcm is not None:
-                lj.pcm.close()
+            lj.release()
 
     def _timing(self, lj, t0, t_body, t_end):
         """timing breakdown of a long job (s; times "..._at_s" from the start of the request)."""
@@ -999,9 +1557,16 @@ class Server:
                          extra_windows=sum(1 for x in sk.windows if x["tag"] in ("S", "F")),
                          **{k: sk.counts.get(k, 0) for k in ("phrase_windows", "sparse_segments", "sparse_replaced",
                                                              "fill_units", "fill_used", "fill_empty", "fill_phrase_dropped")}),
-            audio_s_per_wall_s=round(dur / total, 1) if total > 0 else None, input=lj.info)
+            audio_s_per_wall_s=round(dur / total, 1) if total > 0 else None, input=lj.info,
+            stream=dict(mode=self.args.stream_upload, streamed=lj.spec, restarted=lj.restarted,
+                        started_at_s=rel("submitted") if lj.spec else None, upload_end_at_s=round(t_body - t0, 3),
+                        verified_at_s=rel("verified"),
+                        first_window_before_upload_end_s=round(t_body - t0 - (t["first_window"] - lj.t0), 3)
+                        if "first_window" in t else None,
+                        vad_done_after_upload_end_s=round(t["vad_done"] - lj.t0 - (t_body - t0), 3)
+                        if "vad_done" in t else None))
 
-    def _log_long(self, lj, status, t0, t_body, tm):
+    def _log_long(self, lj, status, t0, t_body, tm, extra=""):
         dur = (lj.n or 0) / SR
         if tm is None:
             log(f"LONG id={lj.id} lang={lj.lang} audio_s={dur:.2f} status={status} total_s={time.monotonic() - lj.t0:.3f} "
@@ -1009,17 +1574,25 @@ class Server:
             return
         v = tm["vad"]
         log(f"LONG id={lj.id} lang={lj.lang} audio_s={dur:.2f} status={status} total_s={tm['total_s']} "
-            f"upload_parse_s={tm['upload_parse_s']} decode_s={tm['decode_s']} vad_cpu_s={v['cpu_s']} "
+            f"upload_parse_s={tm['upload_parse_s']} decode_s={tm['decode_s']} clipped={tm['input'].get('clipped')} "
+            f"vad_cpu_s={v['cpu_s']} "
             f"first_region_at_s={v['first_region_at_s']} last_region_at_s={v['last_region_at_s']} "
             f"features_s={tm['features_s']} encode_s={tm['card_encode_s']} ts_pass_s={tm['card_ts_pass_s']} "
             f"starved_s={tm['starved_s']} waiting_s={tm['waiting_behind_others_s']} first_window_at_s={tm['first_window_at_s']} "
             f"assembly_s={tm['assembly_s']} windows={tm['windows']} tokens={tm['tokens']} stops={json.dumps(tm['stops'])} "
             f"regions={v['regions']} vad_check={v['check']} x={tm['audio_s_per_wall_s']} "
-            f"recover={','.join(tm['recover']['parts']) or 'off'} extra_windows={tm['recover']['extra_windows']}")
+            f"recover={','.join(tm['recover']['parts']) or 'off'} extra_windows={tm['recover']['extra_windows']} "
+            f"streamed={int(tm['stream']['streamed'])} restarted={tm['stream']['restarted'] or '-'} "
+            f"upload_end_at_s={tm['stream']['upload_end_at_s']} vad_done_after_upload_s={tm['stream']['vad_done_after_upload_end_s']}"
+            + extra)
 
     def _long_response(self, lj, t0, t_body, fname, lang, fmt, opts):
         sk = lj.seeker
-        segs = sk.segments
+        if opts.get("tidy", True):                         # copies; sk.segments / sk.windows stay as decoded
+            segs, tc = LF.tidy(sk.segments, sk.windows, lang)
+            tinfo = dict(on=True, **tc)
+        else:
+            segs, tc, tinfo = sk.segments, None, dict(on=False)
         text = LF.full_text(segs)
         dur = (lj.n or 0) / SR
         if fmt == "text":
@@ -1032,16 +1605,17 @@ class Server:
             resp = None
         tm = self._timing(lj, t0, t_body, time.monotonic())
         if resp is None:
-            srv = dict(tm, path="long", ignored=opts["ignored"],
+            srv = dict(tm, path="long", ignored=opts["ignored"], tidy=tinfo,
                        windows_detail=[[w["start"], w["end"], w["next"], w["stop"], w["rule"], w["tokens"], w["n_ts"]]
                                        + ([w["tag"]] if lj.recover else []) for w in sk.windows])
             body = dict(task="transcribe", language=LANG_NAME[lang], duration=round(dur, 3), text=text,
-                        segments=LF.api_segments(segs), server=srv)
+                        segments=LF.api_segments(segs, sk.windows), server=srv)
             resp = web.json_response(body, dumps=lambda o: json.dumps(o, ensure_ascii=False))
         self.served += 1
         self.long["served"] += 1
         self.long["audio_s"] += dur
-        self._log_long(lj, 200, t0, t_body, tm)
+        nz = tc is not None and (tc["clamped"] or tc["dropped"] or tc["trimmed"])
+        self._log_long(lj, 200, t0, t_body, tm, f" tidy={tc['clamped']}/{tc['dropped']}/{tc['trimmed']}" if nz else "")
         if self.args.log_text:
             log(f"LONG id={lj.id} file={fname!r} text={text[:2000]!r}")
         return resp
@@ -1058,6 +1632,8 @@ async def amain(args):
     app = web.Application(middlewares=[srv.middleware], client_max_size=srv.limit + 65536)
     app.router.add_get("/health", srv.health)
     app.router.add_post("/v1/audio/transcriptions", srv.transcriptions)
+    app.router.add_get("/v1/models", srv.models)
+    app.router.add_get("/v1/models/{model}", srv.models)
     runner = web.AppRunner(app, access_log=None, handler_cancellation=False)
     await runner.setup()
     site = web.TCPSite(runner, args.host, args.port, shutdown_timeout=30.0)
@@ -1113,7 +1689,7 @@ def main():
     ap = argparse.ArgumentParser(description="OpenAI-compatible transcription server (Whisper large-v3-turbo on Blackhole)")
     ap.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1)")
     ap.add_argument("--port", type=int, default=9000)
-    ap.add_argument("--language", choices=LANGS, default="en", help="language when a request names none")
+    ap.add_argument("--language", choices=LANGS, default="en", help="language when a request names none (no detection)")
     ap.add_argument("--default-mode", choices=MODES, default="auto", help="mode when a request names none")
     ap.add_argument("--max-upload-mb", type=float, default=2048.0)
     ap.add_argument("--max-audio-s", type=float, default=14400.0, help="longer audio -> 413 (long path)")
@@ -1128,6 +1704,17 @@ def main():
                          "response reports server.vad.probs_exact / verify_regions (slower)")
     ap.add_argument("--warmup-audio", help="also warm up on this audio file (twice per language)")
     ap.add_argument("--log-text", action="store_true", help="log file names and transcripts")
+    ap.add_argument("--opus-workers", type=int, default=4,
+                    help="decoder worker processes per mono Ogg Opus long job in the helper (0: one sequential decoder)")
+    ap.add_argument("--stream-upload", choices=("on", "off"), default="on",
+                    help="start the long path while a large WAV or an Ogg Opus upload is still arriving (speculative; the answer is "
+                         "the same as with off)")
+    ap.add_argument("--utterance-vad", choices=("phrase", "all", "off"), default="phrase",
+                    help="utterance path with vad_filter=true, the long path's VAD in the helper as a decision only (the card's "
+                         "input is unchanged): phrase (default) = consulted only when the card's final text is a stock phrase, "
+                         "empty answer when it finds no speech region; all = consulted on every request, no speech region "
+                         "alone -> empty answer (costs real speech: 11 of 3,500 held-out clips with speech came back empty); "
+                         "off = never")
     ap.add_argument("--gap-fill", default="on",
                     help="long-path recovery when a request has no gap_fill field: on (default: all parts), off (method B exactly) "
                          "or a comma list of level, pre, phrase, fill, sparse (docs/SERVER.md)")

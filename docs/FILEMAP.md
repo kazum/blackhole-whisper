@@ -97,6 +97,7 @@ Entry points built on the pipeline:
 - `whisper/tools/make_prep_env.sh` — make_prep_env.sh [prefix]     run INSIDE the container: creates the audio-prep helper's Python environment
 - `whisper/tools/med.py` — -
 - `whisper/tools/nll_ana.py` — per-clip view of an enc_nll result file: how the KL is distributed over clips, robust comparisons
+- `whisper/tools/pace_upload.py` — pace_upload.py URL FILE OUT.json [options] [field=value ...]   multipart upload to serve.py at a fixed rate (stdlib only).
 - `whisper/tools/serve_unit.sh` — serve_unit.sh [--system]   prints a systemd unit file for the transcription server (tools/serve.sh run) to stdout.
 - `whisper/tools/trace_ring_sim/both.py` — -
 - `whisper/tools/trace_ring_sim/ks2.py` — -

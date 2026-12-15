@@ -14,7 +14,12 @@ that refers to it, both under one lock, so the order on the socket is the order 
 memfd files (anonymous shared memory: the container's /dev/shm is 64 MB, too small for hours of PCM).
   -> {"op": "job", "id", "nbytes", "vad": bool, "threshold": 0.35, "agc": bool, "short_s": 30.0 | 0, "max_s",
       "min_s", "sequential": bool}           + fd: memfd holding the uploaded file
+      "grow": true: the upload is still arriving (speculative job): only "nbytes" bytes are valid so far, more are
+      announced by "data" lines, the end by "end"; see "Growing input" below
+  -> {"op": "data", "id", "nbytes"}   {"op": "end", "id", "nbytes"}   (grow jobs: valid bytes so far / final size)
   -> {"op": "cancel", "id"}   {"op": "quit"}
+  -> {"op": "vad", "id", "n", "threshold", "agc"}   + fd: memfd holding n float32 16 kHz mono samples (an utterance
+      the server's card is decoding now): the long path's VAD rule on them, see "Utterance VAD" below
   <- {"ev": "ready", ...versions}
   <- {"ev": "pcm", "id", "in_rate", "in_channels", "codec", "est_s"}   + fd: memfd of float32 16 kHz mono samples,
       written while decoding (it grows; samples [0, n) are valid once a later event says n or a region covers them)
@@ -26,6 +31,12 @@ memfd files (anonymous shared memory: the container's /dev/shm is 64 MB, too sma
   <- {"ev": "decoded", "id", "n", "decode_s", "t"}
   <- {"ev": "done", "id", "n_regions", "check", stats...}   VAD finished (all regions sent)
   <- {"ev": "error", "id", "status", "message"}
+  <- {"ev": "verified", "id", "t"}           grow job: the complete upload decodes exactly as streamed
+  <- {"ev": "spec_fail", "id", "reason"}     grow job: not exact (or an error before the upload was complete and
+      verified); the job has stopped and the server decodes the complete upload with a new job
+  <- {"ev": "vad", "id", "regions", "speech_s", "max_prob", "ms", "error"}   utterance VAD result: the number of
+      speech regions (0 = no speech), their total length, the highest probability, the helper's wall ms; "error" (a
+      string) instead when it failed
 Times "t" are time.monotonic() (CLOCK_MONOTONIC, comparable with the server's).
 
 Decoding: the samples of PyAV + its AudioResampler to float32 mono 16 kHz, produced
@@ -50,6 +61,26 @@ audio after the end and reports "probs_exact" (probabilities bit-identical) and 
 the sent ones) in the done event. "sequential": diagnostic, faster-whisper's own model call (one session, 4 threads:
 bit-identical to faster-whisper's 1-thread session on the files checked; batches of 10000 windows) on the whole-array
 _agc after decoding, regions sent at the end.
+
+Growing input ("grow" jobs, serve.py --stream-upload): the decoder reads the upload memfd only below the announced
+size and blocks (does not fail) when it is ahead of the upload. Decoded this way: PCM WAV on decode_fast's "pcm16k" /
+"pcm" paths (decode_fast.GrowSource: the header read provisionally, samples converted as the bytes arrive; at the end
+the complete file is opened as for any job (decode_fast.probe_wav) and must give the same path, header, data offset and
+sample count and pass the duration check), and Ogg Opus (decode_fast.GrowOgg: FFmpeg reads the memfd as a stream in a
+decoder process; at the end every byte must have been a valid page of the one Opus stream and the complete file,
+opened as for any job, must give the same rate / channels / codec and pass the duration check). Then "verified"
+follows and the job goes on exactly as one submitted with the complete file. Anything else (another format, a
+mismatch, any error before "verified") ends the job with "spec_fail" instead of an error.
+Mono Ogg Opus is decoded in parallel pieces (decode_fast.OpusPar, --opus-workers worker processes; same samples).
+
+Utterance VAD ("vad" op, serve.py's utterance path): the long path's rule on the given samples, computed while the
+card decodes them: gain normalisation (whole-array _agc, which the streaming chunks equal bit for bit; computed by
+AgcBuf into per-thread buffers, bit-identical) when "agc",
+Silero v6 probabilities (the split model: front end in pieces of UTT_PIECE windows in its own pool of
+--utt-vad-threads threads, so that a long job's VAD pieces do not queue in front of it; recurrent part once in
+order; the probabilities equal faster-whisper's model call bit for bit whatever the piece size), faster-whisper's
+get_speech_timestamps with the request's threshold, min silence 160 ms, pad 400 ms, merged as the long path merges.
+The answer is only the region count (and diagnostics); the samples are not changed or sent back.
 """
 import argparse, json, mmap, os, signal, socket, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
@@ -72,8 +103,11 @@ MERGE_GAP = 2.0
 FINAL_MARGIN = 5.0
 MIN_SIL_MS, PAD_MS = 160, 400
 AGC_CHUNK = 10 * SR
+OPUS_WORKERS = 4                # decode_fast.OpusPar worker processes per mono Ogg Opus job
 AGC_STEP = 1                    # gain chunks per pass of the producer loop (then pieces are started)
 AGC_H = (SR // 2) // 2
+UTT_PIECE = 64                  # windows per front-end piece of the utterance VAD (the probabilities do not depend on it)
+UTT_MAX = 30 * SR + SR          # utterance VAD: gain buffers sized for this many samples (longer input: grown)
 MODEL_PATH = os.path.join(get_assets_path(), "silero_vad_v6.onnx")
 
 OUT_LOCK = threading.Lock()
@@ -99,6 +133,15 @@ def session(threads):
 
 
 # ---- gain normalisation (whole array) --------------------------------------------------------------------------------
+def limit(a):
+    """the decoded samples limited to full scale [-1, 1] (before anything uses them; a decoder can overshoot, e.g.
+    FFmpeg's Opus decoder by 2,000 x in a burst): (array, number of samples changed). Finite input."""
+    if not len(a) or (a.max() <= 1.0 and a.min() >= -1.0):
+        return a, 0
+    k = int(np.count_nonzero(a > 1.0)) + int(np.count_nonzero(a < -1.0))
+    return np.clip(a, -1.0, 1.0), k
+
+
 def _moving_avg(x, win):
     n, h = len(x), win // 2
     c = np.empty(n + 1, np.float64)
@@ -119,6 +162,56 @@ def _agc(audio, target_rms=0.05, max_gain=16.0, win=SR // 2):
     rms = np.sqrt(_moving_avg(audio * audio, win) + 1e-10)
     gain = _moving_avg(np.clip(target_rms / rms, 1.0, max_gain), win)
     return np.clip(audio * gain, -1.0, 1.0)
+
+
+class AgcBuf:
+    """_agc for utterances (<= UTT_MAX samples) into buffers kept by the calling thread: the same operations in the same
+    order and dtypes as _agc / _moving_avg (bit-identical output, checked), without the
+    per-call allocation of about 20 MB. With the allocations, the page faults of those fresh pages made _agc of 30 s take
+    about 15 ms in the helper instead of about 6 (2026-12-15; malloc thresholds removed it too).
+    The result is a view into the buffers: valid until this thread calls it again."""
+    tls = threading.local()
+
+    def __init__(self, n):
+        self.cap = n
+        self.c = np.empty(n + 1, np.float64)
+        self.o64 = np.empty(n, np.float64)
+        self.f = [np.empty(n, np.float32) for _ in range(4)]
+
+    @classmethod
+    def agc(cls, audio, target_rms=0.05, max_gain=16.0, win=SR // 2):
+        n = len(audio)
+        b = getattr(cls.tls, "buf", None)
+        if b is None or b.cap < n:
+            b = cls.tls.buf = cls(max(n, UTT_MAX))
+        f0, f1, f2, f3 = (x[:n] for x in b.f)
+        np.multiply(audio, audio, out=f0)
+        b.mavg(f0, win, f1)                              # _moving_avg(audio * audio, win)
+        np.add(f1, 1e-10, out=f1)
+        np.sqrt(f1, out=f1)                              # rms
+        np.divide(target_rms, f1, out=f1)
+        np.clip(f1, 1.0, max_gain, out=f1)
+        b.mavg(f1, win, f2)                              # gain
+        np.multiply(audio, f2, out=f3)
+        np.clip(f3, -1.0, 1.0, out=f3)
+        return f3
+
+    def mavg(self, x, win, out32):
+        """_moving_avg(x, win) into out32"""
+        n, h = len(x), win // 2
+        c = self.c[:n + 1]
+        c[0] = 0.0
+        np.cumsum(x, dtype=np.float64, out=c[1:])
+        out = self.o64[:n]
+        a, b = min(h, n), max(n - h, 0)
+        if b > a:
+            np.subtract(c[a + h:b + h], c[a - h:b - h], out=out[a:b])
+            np.divide(out[a:b], 2 * h, out=out[a:b])
+        for sl in (slice(0, a), slice(max(a, b), n)):
+            i = np.arange(sl.start, sl.stop)
+            lo, hi = np.clip(i - h, 0, n), np.clip(i + h, 0, n)
+            out[sl] = (c[hi] - c[lo]) / np.maximum(hi - lo, 1)
+        out32[:] = out
 
 
 class _Override:
@@ -218,7 +311,53 @@ def speech_in(sp, lo, hi):
     return [[int(r[0]), int(r[1]), int(p[0]), int(p[1])] for r, p in sp if p[0] >= lo and p[1] <= hi]
 
 
+# ---- utterance VAD -----------------------------------------------------------------------------------------------------
+def utt_vad(h, msg, fd):
+    """the "vad" op (a thread of Helper.utt_req): the long path's VAD rule on an utterance; emits one "vad" event."""
+    t0 = time.monotonic()
+    ev = dict(ev="vad", id=msg.get("id"))
+    try:
+        try:
+            n = int(msg["n"])
+            x = np.frombuffer(os.pread(fd, n * 4, 0), np.float32)
+        finally:
+            os.close(fd)
+        if len(x) != n or n == 0:
+            raise ValueError(f"expected {n} samples, got {len(x)}")
+        thr = float(msg.get("threshold", 0.35))
+        y = AgcBuf.agc(x) if msg.get("agc", True) else x
+        t1 = time.monotonic()
+        n_w = vad_exact.n_windows(n)
+        get = vad_exact.array_getter(y)
+        futs = [h.utt_pool.submit(lambda a=a, b=min(a + UTT_PIECE, n_w): h.model.front(vad_exact.make_rows(get, a, b, n_w)))
+                for a in range(0, n_w, UTT_PIECE)]
+        rec = h.rnn_get()
+        try:
+            probs = np.concatenate([rec.feed(f.result()) for f in futs])
+        finally:
+            h.rnn_put(rec)
+        t2 = time.monotonic()
+        OVR.tls.probs = probs
+        try:
+            spans = get_speech_timestamps(np.zeros(n, np.float32), VadOptions(
+                threshold=thr, min_silence_duration_ms=MIN_SIL_MS, speech_pad_ms=PAD_MS, max_speech_duration_s=float("inf")))
+        finally:
+            OVR.tls.probs = None
+        regs = merge([(sp["start"], sp["end"]) for sp in spans])
+        ev.update(regions=len(regs), speech_s=round(sum(hi - lo for lo, hi in regs) / SR, 3),
+                  max_prob=round(float(probs.max()), 4) if len(probs) else 0.0,
+                  agc_ms=round((t1 - t0) * 1e3, 3), probs_ms=round((t2 - t1) * 1e3, 3))
+    except Exception as e:  # noqa  (the server fails open)
+        ev["error"] = f"{type(e).__name__}: {str(e)[:160]}"
+    ev["ms"] = round((time.monotonic() - t0) * 1e3, 3)
+    emit(ev)
+
+
 # ---- a job ------------------------------------------------------------------------------------------------------------
+class _Stop(Exception):
+    """a grow job's input wait ended by cancel / failure"""
+
+
 class Job:
     def __init__(self, h, msg, in_fd):
         self.h, self.id, self.in_fd = h, msg["id"], in_fd
@@ -230,8 +369,12 @@ class Job:
         self.dump = msg.get("dump")                      # diagnostic: <dump>.probs.npy and agc_sha in the done event
         self.verify = bool(msg.get("verify", False))     # diagnostic: faster-whisper's own call afterwards
         self.cancelled = False
+        self.grow = bool(msg.get("grow", False))         # the upload is still arriving (speculative)
+        self.in_avail, self.in_eof = self.nbytes, not self.grow
+        self.verified = not self.grow
         self.cv = threading.Condition()
         self.n_dec, self.final, self.failed = 0, False, False
+        self.clipped = 0                                 # samples limited to full scale
         self.pcm_fd, self.cap, self.maps = None, 0, []
         self.t0 = time.monotonic()
         self.stats = dict(agc_cpu_s=0.0, vad_cpu_s=0.0, rnn_cpu_s=0.0, scan_cpu_s=0.0, pieces=0)
@@ -248,12 +391,50 @@ class Job:
         return np.frombuffer(self.maps[-1], np.float32, count=b - a, offset=a * 4)
 
     def fail(self, status, message):
+        if not self.verified:                            # grow job: the server decides with the complete upload
+            return self.spec_fail(f"error {status}")
         with self.cv:
             if self.failed or self.cancelled:
                 return
             self.failed = True
             self.cv.notify_all()
         emit(dict(ev="error", id=self.id, status=status, message=message))
+
+    def spec_fail(self, reason):
+        with self.cv:
+            if self.failed or self.cancelled:
+                return
+            self.failed = True
+            self.cv.notify_all()
+        emit(dict(ev="spec_fail", id=self.id, reason=reason))
+
+    # ---- growing input (grow jobs) ------------------------------------------------------------------------------
+    def feed(self, nbytes, end):
+        with self.cv:
+            self.in_avail = max(self.in_avail, nbytes)
+            if end:
+                self.in_avail, self.in_eof = nbytes, True
+            self.cv.notify_all()
+
+    def wait(self, off):
+        """valid input bytes once `off` bytes are valid or the input is complete (blocks; _Stop on cancel / failure)"""
+        with self.cv:
+            while self.in_avail < off and not self.in_eof and not (self.cancelled or self.failed):
+                self.cv.wait()
+            if self.cancelled or self.failed:
+                raise _Stop
+            return self.in_avail
+
+    def read_at(self, off, n):
+        end = min(off + n, self.wait(off + n))
+        out, p = [], off
+        while p < end:
+            b = os.pread(self.in_fd, end - p, p)
+            if not b:
+                raise _Stop                              # (the memfd never shrinks)
+            out.append(b)
+            p += len(b)
+        return b"".join(out)
 
     # ---- decoding (job thread) ----------------------------------------------------------------------------------
     def run(self):
@@ -271,13 +452,32 @@ class Job:
                 pass
 
     def _decode(self):
-        f = os.fdopen(os.dup(self.in_fd), "rb")
-        f.seek(0)
+        if self.grow and self.short_s > 0:               # (the server speculates only on the long route)
+            return self.spec_fail("params")
+        # an open file description of its own: the server and other jobs (a speculative one and the job that replaces
+        # it) share the memfd, and the decoders seek
+        f = open(f"/proc/self/fd/{self.in_fd}", "rb")
         try:
             try:
-                src = decode_fast.open_source(f, threads=self.h.dec_threads, proc=self.h.dec_proc)
+                if self.grow:
+                    try:
+                        src = decode_fast.GrowSource(self)
+                    except decode_fast.NotStreamable:
+                        if not self.h.dec_proc:
+                            raise
+                        # Ogg Opus: read as a stream by a decoder process (decode_fast.GrowOgg)
+                        src = decode_fast.GrowOgg(self, f"/proc/{os.getpid()}/fd/{f.fileno()}",
+                                                  threads=self.h.dec_threads, workers=self.h.opus_workers)
+                else:
+                    src = decode_fast.open_source(f, threads=self.h.dec_threads, proc=self.h.dec_proc,
+                                                  opus_workers=self.h.opus_workers)
+            except decode_fast.NotStreamable:
+                return self.spec_fail("format")
+            except _Stop:
+                return
             except Exception as e:  # noqa
                 return self.fail(415, f"could not decode the audio file: {str(e)[:160]}")
+            self.src = src                               # (go(): the first region is known)
             try:
                 meta = src.meta
                 est = meta["est_s"]
@@ -297,6 +497,8 @@ class Job:
                 def flush(a):
                     if not np.isfinite(a).all():
                         raise ValueError("nonfinite")
+                    a, k = limit(a)                      # full scale, before the gain, the VAD and the card see it
+                    self.clipped += k
                     n0 = self.n_dec
                     if n0 + len(a) > lim:
                         raise OverflowError
@@ -321,7 +523,19 @@ class Job:
                                 routed = True
                                 emit(dict(ev="long", id=self.id))
                                 self._start_vad()
+                    if self.grow:                        # the complete upload must decode exactly like this
+                        self.wait(1 << 62)
+                        why = src.verify(f, self.max_s)
+                        if why is not None:
+                            return self.spec_fail(why)
+                        with self.cv:
+                            if self.cancelled or self.failed:
+                                return
+                            self.verified = True
+                        emit(dict(ev="verified", id=self.id, t=time.monotonic()))
                     self.stats["decode_frames"] = meta.get("frames")
+                except _Stop:
+                    return
                 except OverflowError:
                     return self.fail(413, f"audio longer than the limit of {self.max_s:.1f} s")
                 except ValueError as e:
@@ -340,9 +554,9 @@ class Job:
         if n / SR < self.min_s:
             return self.fail(400, f"audio too short ({n / SR:.3f} s; the minimum is {self.min_s:g} s)")
         if not routed:                                   # whole file <= short_s: the utterance path takes it
-            emit(dict(ev="short", id=self.id, n=n, decode_s=dt))
+            emit(dict(ev="short", id=self.id, n=n, decode_s=dt, clipped=self.clipped))
             return
-        emit(dict(ev="decoded", id=self.id, n=n, decode_s=dt, t=time.monotonic()))
+        emit(dict(ev="decoded", id=self.id, n=n, decode_s=dt, t=time.monotonic(), clipped=self.clipped))
 
     def _start_vad(self):
         target = self._vad_seq if self.sequential else self._vad if self.vad else self._novad
@@ -540,13 +754,17 @@ class Job:
         def send(lo, hi, speech=None):
             t = time.monotonic()
             coll["sent"].append([lo, hi])
-            if coll["first"] is None:
+            first = coll["first"] is None
+            if first:
                 coll["first"] = t
             coll["last"] = t
             ev = dict(ev="region", id=self.id, lo=int(lo), hi=int(hi), t=t)
             if speech is not None:
                 ev["speech"] = speech
             emit(ev)
+            go = getattr(getattr(self, "src", None), "go", None)
+            if first and go is not None:
+                go()                                      # an Ogg Opus decode may now start its workers
 
         # producer: gain normalisation in chunks as decoding goes on; a piece is started once all its samples are
         # gain-normalised (a piece that ends before the decoded samples cannot hold the last window: n_w > nd // 512)
@@ -693,8 +911,10 @@ class Job:
 class Helper:
     def __init__(self, a):
         self.piece, self.dec_threads, self.dec_proc = a.piece, a.decode_threads, a.decode_proc == "on"
+        self.opus_workers = a.opus_workers if self.dec_proc else 0
         if self.dec_proc:
             decode_fast.TAG = a.tag
+            decode_fast.OPUS_W = self.opus_workers
             decode_fast.prestart()
         self.model = vad_exact.SplitSilero(a.vad_model_dir)
         import hashlib
@@ -703,13 +923,27 @@ class Helper:
             raise SystemExit(f"prep_helper: the split Silero model in {a.vad_model_dir or vad_exact.DEFAULT_DIR} was not "
                              f"made from {MODEL_PATH}; run split_model.py again")
         self.pool = ThreadPoolExecutor(max_workers=a.vad_threads, thread_name_prefix="vad")
+        # utterance VAD: its own pool (front-end sessions are per thread: created here, not on the first request) and
+        # a stack of recurrent-part sessions (state is per call: vad_exact.Recurrent)
+        self.utt_threads = max(1, a.utt_vad_threads)
+        self.utt_pool = ThreadPoolExecutor(max_workers=self.utt_threads, thread_name_prefix="uvad")
+        bar = threading.Barrier(self.utt_threads)
+        warm = np.zeros((1, WINDOW + CONTEXT), np.float32)
+        for f in [self.utt_pool.submit(lambda: (bar.wait(30), self.model.front(warm))) for _ in range(self.utt_threads)]:
+            f.result()
+        # requests run in persistent threads: a fresh thread per request made the whole-array _agc of 30 s take
+        # 11 - 15 ms instead of 5.3 ms (2026-12-15; inferred: allocator pages of short-lived
+        # threads are faulted in again on every call)
+        self.utt_req = ThreadPoolExecutor(max_workers=2, thread_name_prefix="uvad-req")
+        self.rnn_lock = threading.Lock()
+        self.rnn_free = [self.model.recurrent().s for _ in range(2)]
         self.jobs = {}
         OVR.seq = type("Seq", (), {})()
         OVR.seq.session = session(4)
 
     def serve(self):
         emit(dict(ev="ready", pid=os.getpid(), av=av.__version__, onnxruntime=onnxruntime.__version__,
-                  numpy=np.__version__, piece=self.piece, warmup=0, threads=self.pool._max_workers, vad="split", decode_proc=self.dec_proc,
+                  numpy=np.__version__, piece=self.piece, warmup=0, threads=self.pool._max_workers, utt_vad_threads=self.utt_threads, vad="split", decode_proc=self.dec_proc,
                   split_sha256=[self.model.info.get("front_sha256"), self.model.info.get("rnn_sha256")]))
         for line in sys.stdin.buffer:
             try:
@@ -724,12 +958,28 @@ class Helper:
                 j = Job(self, msg, fds[0])
                 self.jobs[j.id] = j
                 threading.Thread(target=self._run, args=(j,), daemon=True, name=f"job-{j.id}").start()
+            elif op == "vad":
+                _, fds, _, _ = socket.recv_fds(SOCK, 64, 1)
+                self.utt_req.submit(utt_vad, self, msg, fds[0])
+            elif op in ("data", "end"):
+                j = self.jobs.get(msg.get("id"))
+                if j is not None:
+                    j.feed(int(msg["nbytes"]), op == "end")
             elif op == "cancel":
                 j = self.jobs.get(msg.get("id"))
                 if j is not None:
                     with j.cv:
                         j.cancelled = True
                         j.cv.notify_all()
+
+    def rnn_get(self):
+        with self.rnn_lock:
+            sess = self.rnn_free.pop() if self.rnn_free else None
+        return vad_exact.Recurrent(sess if sess is not None else self.model.recurrent().s)
+
+    def rnn_put(self, rec):
+        with self.rnn_lock:
+            self.rnn_free.append(rec.s)
 
     def _run(self, j):
         j.run()
@@ -756,11 +1006,14 @@ def main():
     ap.add_argument("--sock-fd", type=int, required=True)
     ap.add_argument("--vad-threads", type=int, default=6)
     ap.add_argument("--piece", type=int, default=1024, help="windows (512 samples) per VAD front-end piece")
+    ap.add_argument("--utt-vad-threads", type=int, default=6, help="front-end threads of the utterance VAD (\"vad\" op)")
     ap.add_argument("--warmup", type=int, default=0, help="ignored (the parallel VAD is exact; kept for old callers)")
     ap.add_argument("--vad-model-dir", default=None, help="split Silero model (default <sys.prefix>/share/silero_split)")
     ap.add_argument("--decode-threads", type=int, default=4, help="FLAC frame threads")
     ap.add_argument("--decode-proc", choices=("on", "off"), default="on",
                     help="decode streams that need the resampler (other rates, stereo) in a decoder process")
+    ap.add_argument("--opus-workers", type=int, default=OPUS_WORKERS,
+                    help="worker processes per mono Ogg Opus job (decode_fast.OpusPar; 0: decoded in one piece)")
     ap.add_argument("--tag", default="")
     a = ap.parse_args()
     SOCK = socket.socket(fileno=a.sock_fd)

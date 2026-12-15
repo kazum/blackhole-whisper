@@ -6,16 +6,21 @@ Audio of up to 30 s goes through the pipeline in one pass (the utterance path); 
 activity detection and decoded window by window in timestamp mode (the long path).
 
 ```bash
-bash whisper/tools/serve.sh start                  # 127.0.0.1:9000; about 15 s once the kernels are compiled
+bash whisper/tools/serve.sh start                  # 127.0.0.1:9000; 10 - 15 s once the kernels are compiled
 curl http://127.0.0.1:9000/health
-curl http://127.0.0.1:9000/v1/audio/transcriptions -F file=@clip.wav -F language=en
-curl http://127.0.0.1:9000/v1/audio/transcriptions -F file=@clip.flac -F language=ja -F response_format=verbose_json
-curl http://127.0.0.1:9000/v1/audio/transcriptions -F file=@meeting.m4a -F language=en -F response_format=srt
+curl http://127.0.0.1:9000/v1/models
+curl http://127.0.0.1:9000/v1/audio/transcriptions -F language=en -F file=@clip.wav
+curl http://127.0.0.1:9000/v1/audio/transcriptions -F language=ja -F response_format=verbose_json -F file=@clip.flac
+curl http://127.0.0.1:9000/v1/audio/transcriptions -F language=en -F response_format=srt -F file=@meeting.ogg
 bash whisper/tools/serve.sh status
 bash whisper/tools/serve.sh stop                   # finishes the running item, closes the device, checks the card
 ```
 
-`clip.wav`, `clip.flac` and `meeting.m4a` stand for audio files of your own (a fetched FLEURS clip such as
+Put the form fields before the file (as above): the server starts on a long upload while it is still arriving, and
+a field that arrives after the file and differs from the server's default makes it start that work again
+("Upload processed while it arrives" below). The OpenAI SDKs send the file last.
+
+`clip.wav`, `clip.flac` and `meeting.ogg` stand for audio files of your own (a fetched FLEURS clip such as
 `whisper/fleurs_en/f0000.wav` will do).
 
 `serve.sh start` takes the device lock and keeps it until `stop`: `dev_batch.sh` jobs wait while the server runs.
@@ -27,6 +32,9 @@ Options after `start` go to `serve.py`:
 | `--language` | `en` | language of a request that names none |
 | `--default-mode` | `auto` | `mode` of a request that names none |
 | `--gap-fill` | `on` | recovery on the long path when a request has no `gap_fill` field (`on`, `off` or a list of parts) |
+| `--stream-upload` | `on` | start the long path while a PCM WAV or Ogg Opus upload is still arriving (`off`: after the upload); the response is the same either way |
+| `--opus-workers` | 4 | decoder worker processes for a mono Ogg Opus upload on the long path (`0`: one sequential decoder) |
+| `--utterance-vad` | `phrase` | when the utterance path asks the VAD whether there was speech: `phrase`, `all` or `off` ("No speech on the utterance path" below) |
 | `--max-upload-mb` | 2048 | larger uploads: 413 |
 | `--max-audio-s` | 14400 | longer audio: 413 |
 | `--max-queue` | 64 | utterance requests waiting before 503 |
@@ -48,41 +56,96 @@ The log is `whisper/out/serve.log` (`TT_SERVE_LOG`).
 |---|---|
 | `file` | required. Utterance path: anything libsndfile decodes (WAV, FLAC, OGG Vorbis / Opus, MP3, AIFF), mixed to mono, resampled to 16 kHz with soxr when needed; other formats (M4A / AAC, MP4, WebM, ...) are decoded by the prep helper with PyAV. Long path: anything PyAV (FFmpeg) reads. At most `--max-audio-s` (4 h) and `--max-upload-mb` |
 | `mode` | `auto` (default): up to 30.0 s the utterance path, longer the long path; `utterance`: always the utterance path (longer -> 413); `long`: the long path also for short audio |
-| `language` | `en` or `ja`; default `--language`. No language detection |
+| `language` | `en` or `ja`; default `--language` (`en`). No language detection: `auto` -> 400 |
 | `response_format` | `json` (default, `{"text": ...}`), `text`, `srt`, `vtt`, `verbose_json` (below) |
-| `vad_filter` | long path: `true` (default) or `false` (no VAD: the seek rule over the whole file; the model then writes text into long silences) |
+| `vad_filter` | `true` (default) or `false`. Long path: `false` = no VAD, the seek rule over the whole file (the model then writes text into long silences). Utterance path: `false` = the VAD is never asked |
 | `vad_threshold` | Silero speech threshold, 0 < t < 1, default 0.35 |
 | `vad_agc` | `true` (default): gain normalisation before the VAD |
 | `vad_sequential` | `true`: diagnostic, the VAD as one sequential call after decoding (regions only at the end; recovery parts that need speech spans are not applied) |
-| `gap_fill` | long path: `true` (all recovery parts), `false` (no recovery), or a comma list of `level,pre,phrase,fill,sparse`; default `--gap-fill`. Ignored on the utterance path. See "Recovery" |
+| `gap_fill` | long path: `true` (all recovery parts), `false` (no recovery), or a comma list of `level,pre,phrase,fill,sparse`; default `--gap-fill`. See "Recovery" |
+| `tidy` | long path: `true` (default) or `false` (the segments exactly as decoded). See "Output tidying" |
 | `timestamp_granularities[]` | `segment` accepted; `word` -> 400 |
 | `temperature` | absent or `0` |
 | `batch_size`, `beam_size`, `model` | accepted and ignored (on the long path `batch_size` / `beam_size` are listed in `server.ignored`) |
 
-Not supported, answered with 400: `prompt`, word timestamps, `condition_on_previous_text=true`, other temperatures.
-Other unknown fields are ignored; of a field sent twice, the last one counts.
+Not supported, answered with 400: `prompt`, word timestamps, `condition_on_previous_text=true`, other temperatures,
+`language=auto`. The utterance path ignores `gap_fill` and `tidy`. Other unknown fields are ignored; of a field sent
+twice, the last one counts.
 
-`verbose_json`:
-- utterance path: `text`, `language`, `duration`, `ids` (token ids), one segment for the whole clip, `server`
-  (timings of the request in ms and the pipeline's metrics); `srt` / `vtt` give that one segment;
-- long path: `text`, `language`, `duration`, `segments` (`id`, `start`, `end`, `text`, `tokens` including the
-  timestamp tokens, `window`), `server` (timing breakdown, counts, `recover`, `windows_detail`, `ignored`).
+`verbose_json` has `task`, `language` (`english` / `japanese`), `duration`, `text`, `segments` and `server`. The
+segments carry the same keys in the same order on both paths: `id`, `seek`, `start`, `end`, `text`, `tokens`,
+`temperature`, `compression_ratio`, `window`. `avg_logprob` and `no_speech_prob` are not given: the card returns token
+ids only, and a made-up value would switch off a client's own checks.
+- utterance path: one segment for the whole clip (`seek` 0, `window` 0, `temperature` and `compression_ratio` of the
+  greedy pass or its fallback; when the stock-phrase guard replaced the text by its timestamp-mode pass, they are
+  still those of the pass before), `ids` (token ids including end of text), `server` (timings of the request in ms, the
+  pipeline's metrics, `vad`: see "No speech on the utterance path"); `srt` / `vtt` give that one segment;
+- long path: one or more segments per window; `seek` = the window's start in 10-ms frames, `temperature` 0.0 (one
+  greedy timestamp-mode pass per window), `compression_ratio` of the window's text (shared by its segments),
+  `tokens` including the timestamp tokens, `window` = index into `server.windows_detail`; `server` has the timing
+  breakdown, counts, `recover`, `windows_detail`, `input`, `stream`, `tidy` and `ignored` (below).
 
 | status | when |
 |---|---|
-| 400 | missing `file`, empty or too short audio (< 0.1 s), unsupported language or parameter |
-| 401 | wrong or missing key, when a key is configured |
+| 400 | missing `file`, empty or too short audio (< 0.1 s), non-finite samples, unsupported language or parameter |
+| 401 | wrong or missing key on a `/v1/` route, when a key is configured |
+| 404 | unknown path or model id |
 | 413 | `mode=utterance` and audio longer than 30 s; audio longer than `--max-audio-s`; upload over `--max-upload-mb` |
 | 415 | not decodable as audio (also when the prep helper is down and the format needs it) |
 | 503 | starting, stopping (also long jobs in progress), queue or long-job limit reached, prep helper not available |
 | 500 | error in the pipeline (the server then stops, because the state of the card is unknown), or the prep helper died during the job (it is started again) |
 
-Silence only, on the long path, gives 200 with an empty text.
+Errors have the form `{"error": {"message", "type", "param", "code"}}`. Silence only, on the long path, gives 200
+with an empty text; on the utterance path see below.
 
-`GET /health`: `status` (`starting`, `ok`, `stopping`, `failed`; HTTP 200 only when `ok`), `in_flight`, `waiting`,
-`running`, `served`, `errors`, `uptime_s`, `startup`, `long` (`active`, `served`, `cancelled`, `failed` = 5xx,
-`rejected` = 4xx of long-path requests, `audio_s`, `ts_rules` = `card` or `host`, `ts_undecided` = timestamp-mode
-tokens the host decided), `prep` (`state`, `pid`, `starts`).
+`GET /v1/models`: `{"object": "list", "data": [{"id": "whisper-large-v3-turbo", "object": "model", "created",
+"owned_by": "local"}]}` (`created` = the server's start); `GET /v1/models/whisper-large-v3-turbo` gives that object,
+any other id 404.
+
+`GET /health` (never needs a key): `status` (`starting`, `ok`, `stopping`, `failed`; HTTP 200 only when `ok`),
+`languages`, `default_language`, `language_detection` (`false`), `model`, `default_mode`, `in_flight`, `waiting`,
+`running`, `served`, `errors` (count per status), `uptime_s`, `startup` (s per phase), `long` (`active`, `served`,
+`cancelled`, `failed` = 5xx, `rejected` = 4xx of long-path requests, `audio_s`, `ts_rules` = `card` or `host`,
+`ts_undecided` = timestamp-mode tokens the host decided), `prep` (`state`, `pid`, `starts`), `stream` (`mode`,
+`active`, `started`, `kept`, `restarted` and `not_started` with a count per reason), `utterance_vad` (`mode`,
+`consulted`, `empty`, `kept`, `failed_open` per reason, `not_consulted`, `not_requested`).
+
+## No speech on the utterance path
+
+The utterance path decodes without VAD, and for silence the model usually writes one of its stock phrases (the
+list of the pipeline's guard, `STOCK_PHRASES` in `whisper/sram_whisper.py`). With `--utterance-vad phrase` (the
+default) and `vad_filter=true`, the server checks such an answer: when the final text is a stock phrase, the prep
+helper runs the long path's VAD (same model, `vad_threshold`, `vad_agc`, span and merge rules) on the samples the card
+decoded, and if it finds no speech region the answer is empty (`text` "", `segments` [], `ids` []; `text` format: an
+empty line; `srt` / `vtt`: no cues; `json`: `{"text": ""}`). Any other answer is returned without asking the helper.
+The card's input is never changed. `server.vad` in `verbose_json`: `mode`, `filter`, `consulted`, `speech` (`true`,
+`false`, or `null` = no verdict) and, when consulted, `regions`, `speech_s`, `max_prob`, `ms`, `wait_ms`. Without a
+verdict (helper not available, VAD error, or none within 5 s of the card's answer) the card's answer is returned and
+counted in `/health` (`failed_open`). The request log line ends with `vad=speech|EMPTY|failopen|skip|off`.
+
+Checked on the FLEURS test sets, the held-out sets (seven samples of 500 clips from six corpora, [DATA.md](DATA.md))
+and the two edge-case sets (`edge_en`, `edge_ja`: silence, noise, cuts shorter than 1 s, ...): the VAD was consulted for 24 clips and emptied 10 of them; none of
+the 10 had a text equal to its reference (silences of 1 - 30 s, three cuts of 0.2 - 0.5 s, and one 0.55-s clip of
+quiet speech whose answer was a stock phrase other than its one reference word). Every other clip gave the same ids
+as without the check. 50-Hz hum, a 1-kHz tone and clicks also come back empty.
+
+What it does not cover:
+- Noise, and cuts shorter than about 1 s, can return two or three characters that are not a stock phrase; those are
+  returned (for example 2 characters for 5 s of white noise).
+- A stock phrase that was really spoken, too quietly for the VAD to find, is emptied. The test sets held one real
+  stock phrase (an AMI clip shorter than 2 s); the VAD found its speech and it was kept. On the long path the
+  `phrase` part of recovery drops a window whose whole text is a stock phrase without asking the VAD, so a really
+  spoken "Thank you." alone in a window is lost there.
+- Very quiet audio: FLEURS clips attenuated by 40 dB (below -93 dBFS) came back empty for 6 of 100 (16-bit WAV) and
+  12 of 100 (float32 WAV); for none of them was the answer without the check the answer of the clip at full level.
+  At 20 and 30 dB: none.
+- `--utterance-vad all` asks the VAD on every request and empties every answer without a speech region: that loses
+  real speech (11 of the 3,500 held-out clips with speech in their reference came back empty, one of them 6.7 s
+  long) and is not a default. `off` never asks.
+
+Cost: a request whose answer is not a stock phrase does not touch the helper (latency within run-to-run noise:
+"Measurements"); a consulted 5-s silence took 21.1 ms at the client (verdict 5.8 ms after the card's answer), a
+30-s silence 38.9 ms (19.3 ms after).
 
 ## The long path
 
@@ -94,10 +157,55 @@ through the resampler without a decoder, FLAC uses frame threads, and streams th
 stereo, compressed formats) are decoded in a separate decoder process (one is kept ready), so that decoding does not
 compete with the VAD threads for Python's interpreter lock. Anything unexpected falls back to plain PyAV.
 
-The helper then normalises the gain (0.5 s moving RMS, target 0.05, gain 1 .. 16) and runs Silero VAD v6 as shipped
-with faster-whisper (threshold 0.35, minimum silence 160 ms, padding 400 ms; spans less than 2 s apart form one
-region), all as a pipeline while decoding goes on. The VAD is exact and parallel: the Silero model is split into its
-per-window front end (STFT and convolutions, no state; run in pieces on `--vad-threads` threads) and its recurrent
+Decoded samples are then limited to full scale (+-1.0), on the utterance path as well; `server.input.clipped` (and
+`clipped=` in the `LONG` log line) counts the samples changed. FFmpeg's Opus decoder can turn one packet into a burst
+of up to about 2,200 x full scale lasting some 40 ms, and Whisper's log-mel features are scaled to the loudest value
+of the window: inside speech such a burst empties the window. Measured on a 10-minute Japanese test recording (not
+distributed) with a decoded burst copied into three speech segments: CER 16.20 % without the burst, 22.33 % with
+it, 16.33 % with it limited to full scale. `server.input` also gives `input_rate`, `input_channels` and `codec`.
+
+**Ogg Opus decoded in parallel** (`--opus-workers`, default 4). For a mono Ogg Opus stream the decoder process cuts
+the packet sequence into pieces (1 s, then doubling up to 30 s) at points where FFmpeg's decoder state depends only
+on the two packets before the cut (a CELT-only packet right after a SILK-only one, both TOC code 0, at least 3 bytes,
+no side data), and worker processes decode them. Each piece decodes a pre-roll first. At the first boundary the
+piece's first 50 packets must equal, bit for bit, the decoding of the same packets by the sequential decoder that
+decoded the start of the stream; at every later boundary they must equal the previous piece's decoding of them; sample
+counts and positions must match (the count only where the piece has an end). The comparison is of 48 kHz decoder
+output, before the conversion to 16 kHz. Any mismatch, worker error or unusual stream (an empty packet before the
+end, side data other than on the first and last packet, parameter changes, an invalid TOC) falls back to plain
+sequential decoding from the start, skipping the samples already handed on (they are not compared again). The start of the stream is decoded by the plain code while
+the cut points are found, and a stream without cut points (for example constant bit rate, 60-ms frames, DTX) is
+decoded that way to the end; such streams measured as fast as with `--opus-workers 0`. Checked: 720 piece plans over
+the test files gave the samples of sequential decoding (15 fallbacks, 5 files not taken), as did 70 format and
+encoder test files (among them bit rates of 6 - 128 kbit/s, voip / lowdelay, frames of 2.5 - 60 ms, DTX, FEC, 48 kHz
+and stereo input, chained, truncated and damaged streams).
+Not compared with anything: a divergence inside a piece that does not show in the 50-packet overlap, the end of the
+last piece, and the 16 kHz samples. That the result equals sequential decoding (`--stream-upload off
+--opus-workers 0`) is argued from FFmpeg's decoder being deterministic for identical packets and from a source reading
+of where its state is reset, and was tested on the files above; it is not proven. Which boundaries are used depends
+on which pieces finish first, so it can vary with load.
+
+**Upload processed while it arrives** (`--stream-upload on`). Once 4 MB of the file part have arrived, or, for Ogg
+Opus, once its complete pages hold more than 31 s of audio, the server writes the upload into shared memory as it
+arrives. If the request so far (the fields received before the file plus the server's defaults) would take the long
+path and the file is a PCM WAV whose header gives more than 31 s, or an Ogg Opus stream with more than 31 s so far
+(or `mode=long`), the job starts at once: the helper decodes the growing file (it waits when it is ahead of the
+upload), the VAD runs and the card decodes windows while the body is still arriving. When the body is complete, the
+request is checked exactly as without streaming. The early work is kept only if the request leads to the long path
+with the same language and parameters and the complete file passes these checks: for WAV the same header, data offset,
+sample count and length; for Ogg Opus every byte a valid page of one Opus stream (CRC, BOS only first, EOS only last,
+OpusHead first, nothing after EOS) and the same rate, channels and codec. Page sequence numbers, granule positions
+and the presence of an EOS page are not checked, and the complete file is not decoded again for comparison: that it
+decodes as it was streamed rests on FFmpeg reading such a page sequence the same way from a file and from a stream.
+Otherwise the job is started again from the complete upload (`server.stream.restarted` says why). The response was
+the same either way on the files tested; only the timing differs. Streamed: PCM WAV (s16 / s32 / f32 at 16 kHz or
+other rates, mono or stereo; s24 only at 16 kHz mono) and single-stream Ogg Opus. Not streamed: FLAC, MP3, M4A and other containers (FFmpeg asks for the file size when it opens them), u8
+WAV, chained or multi-stream Ogg, Ogg Vorbis / FLAC; they only skip a copy of the upload.
+
+**VAD.** The helper normalises the gain (0.5 s moving RMS, target 0.05, gain 1 .. 16) and runs Silero VAD v6 as
+shipped with faster-whisper (threshold 0.35, minimum silence 160 ms, padding 400 ms; spans less than 2 s apart form
+one region), all as a pipeline while decoding goes on. The VAD is exact and parallel: the Silero model is split into
+its per-window front end (STFT and convolutions, no state; run in pieces on `--vad-threads` threads) and its recurrent
 part (LSTM and output head; run once, in order, carrying its state), so the speech probabilities equal
 faster-whisper's own sequential call bit for bit. The post-processing is faster-whisper's `get_speech_timestamps`,
 run incrementally; a region is sent to the server as soon as it is final (the VAD has seen 5 s past its end). At
@@ -112,6 +220,23 @@ moves on by this server's own rule (at least 1 s); there is no no-speech skip. A
 text is kept in `verbose_json` (SRT and WebVTT skip it). The card starts on the first region while the VAD of the rest still runs. Without VAD
 (`vad_filter=false`) the whole file is one region.
 
+**Output tidying** (`tidy`, default `true`; `longform.tidy`). Text, segments, SRT and WebVTT are made from the decoded
+segments after three steps, on copies: (1) each segment's start and end are limited to its own window (a window
+shorter than 30 s can name a time after its end); (2) of two neighbouring segments from different windows that
+overlap in time, at least one of them from a recovery window (`S` / `F`), the recovery segment is dropped when its
+whole normalised text (English words, Japanese characters; at least 1 word / 2 characters) repeats the end of the
+segment before it or the start of the segment after it: the same audio decoded twice; (3) the segments in time
+order, remaining overlaps trimmed (a segment starts where the one before it ends, or the one before it ends where it
+starts). No other segment is removed, no text is edited, and decoding, windows and token ids are the same with
+`tidy=false`. `server.tidy`: `on` and the counts `clamped` (step 1), `dropped` (step 2), `trimmed` (step 3; `split`
+and `point` are its two rare cases); the `LONG` log line ends with `tidy=clamped/dropped/trimmed` when one of them is
+not zero. On 151 saved long-path responses (24,062 segments; the public-corpus files of "Measurements" and recordings
+that are not distributed) it removed all 52 overlapping pairs, dropped 6 segments, changed the order of segments in
+1 response, and raised the error of none of the 61 responses that have a reference (they cover 19 files; one of the 6
+dropped segments is in one of them). Not removed: partial repetitions at a seam between windows that do not overlap in
+time (3 of 6,941 Japanese seams, each 2 characters). Step (2) also drops a repetition that was really spoken when it
+overlaps a recovery segment in time; in step (3), rarely, a segment can be moved to a point after its own end.
+
 **Scheduling.** The card runs one item at a time: an utterance request or one window of a long job. Waiting
 utterance requests go first, so a short request waits for at most one window. Several long jobs take turns window
 by window, so a steady stream of utterance requests holds long jobs back. A client that disconnects while its long
@@ -119,13 +244,16 @@ job runs cancels it; an utterance request whose client has gone is still decoded
 window on the card finishes, the job is answered with 503.
 
 **Timing breakdown** in `server` of `verbose_json` (seconds; `..._at_s` = from the start of the request) and one
-`LONG` log line per job: `total_s`, `upload_parse_s`, `decode_s`, `decoded_at_s`, `vad` (`cpu_s`,
-`silero_cpu_s` / `silero_rnn_cpu_s` = front end / recurrent part, `first_region_at_s`, `last_region_at_s`,
-`regions`, `check`), `features_s`, `card_encode_s`, `card_ts_pass_s`, `card_window_s`, `starved_s` (the card idle,
-waiting for the helper), `waiting_behind_others_s`, `first_window_at_s`, `assembly_s`, `windows`, `tokens`,
-`stops`, `recover`, `audio_s_per_wall_s`. `windows_detail` lists each window as `[start, end, next, stop, rule,
-tokens, timestamp tokens]`; with recovery on, an eighth field says what the window was: `B` (a window of the seek
-inside a VAD region; `A` without VAD), `S` (a thin segment decoded again), `F` (gap fill).
+`LONG` log line per job: `total_s`, `upload_parse_s`, `decode_s` (from the helper job's start, so for a streamed job
+it includes the upload), `decoded_at_s`, `vad` (`cpu_s`, `silero_cpu_s` / `silero_rnn_cpu_s` = front end / recurrent
+part, `first_region_at_s`, `last_region_at_s`, `done_at_s`, `regions`, `check`), `features_s`, `card_encode_s`,
+`card_ts_pass_s`, `card_window_s`, `starved_s` (the card idle, waiting for the helper or, when streamed, for the
+upload), `waiting_behind_others_s`, `first_window_at_s`, `last_window_at_s`, `assembly_s`, `windows`, `tokens`,
+`stops`, `recover`, `audio_s_per_wall_s`, `input`, `stream` (`mode`, `streamed`, `restarted`, `started_at_s`,
+`upload_end_at_s`, `verified_at_s`, `first_window_before_upload_end_s`, `vad_done_after_upload_end_s`).
+`windows_detail` lists each window as `[start, end, next, stop, rule, tokens, timestamp tokens]`; with recovery on,
+an eighth field says what the window was: `B` (a window of the seek inside a VAD region; `A` without VAD), `S` (a
+thin segment decoded again), `F` (gap fill).
 
 ## Recovery (`gap_fill`, default on)
 
@@ -166,8 +294,8 @@ for bit on 6,000 test windows; it ends with a line `prep env ok: av ... onnxrunt
 an existing environment without the split model, it installs the packages of the list and builds the split; an
 environment that has the split is left as it is (the packages are not checked against the list). The helper refuses to
 start if the split was made from another model file. Without the environment the server still starts: `/health`
-shows `"prep": {"state": "missing"}`, audio up to 30 s in libsndfile's formats works, and long audio is answered with
-503.
+shows `"prep": {"state": "missing"}`, audio up to 30 s in libsndfile's formats works without the no-speech check,
+and long audio is answered with 503.
 
 ## Access
 
@@ -176,14 +304,15 @@ The server binds to `127.0.0.1` by default. To serve other machines, start it wi
 ```bash
 export ASR_API_KEY='<a long random string>'      # must not be empty: an empty value means no key
 bash whisper/tools/serve.sh start --host 0.0.0.0
-curl http://HOST:9000/v1/audio/transcriptions -H "Authorization: Bearer $ASR_API_KEY" -F file=@clip.wav -F language=en
+curl http://HOST:9000/v1/audio/transcriptions -H "Authorization: Bearer $ASR_API_KEY" -F language=en -F file=@clip.wav
 ```
 
-There is no TLS, and the server is meant for a trusted network: it has no time-outs on requests or uploads, it checks
-some limits only after part of their cost is paid, an error message can contain internal details, and an audio-prep
-helper that stops reading its input blocks it entirely (see "Limits"). For anything beyond a trusted network put a
-reverse proxy in front of it that sets time-outs and size limits. Transcripts and file names are not logged unless `--log-text` is given; each request logs one line with language, audio length, status
-and times.
+With a key, every `/v1/` route (transcriptions and models) needs it; `/health` does not. There is no TLS, and the
+server is meant for a trusted network: it has no time-outs on requests or uploads, it checks some limits only after
+part of their cost is paid, an error message can contain internal details, and an audio-prep helper that stops
+reading its input blocks it entirely (see "Limits"). For anything beyond a trusted network put a reverse proxy in
+front of it that sets time-outs and size limits. Transcripts and file names are not logged unless
+`--log-text` is given; each request logs one line with language, audio length, status and times.
 
 ## Running as a systemd service
 
@@ -251,56 +380,79 @@ pre-check (the card was healthy every time).
 
 ## Measurements
 
-Loopback, one Blackhole p150b, host otherwise quiet; client times include the upload. `whisper/serve_test.py` is the
-test client (`ident`, `robust`, `auth`, `burst`). Run it in the container, for example `bash whisper/tools/cjob.sh
-1800 "python3 /work/serve_test.py ident"`: it needs the container's Python packages and the fetched FLEURS sets, and
-the container shares the host's network, so its default URL `http://127.0.0.1:9000` reaches the server. `robust` also
-uses the prep environment and builds an upload one megabyte larger than the server's upload limit in memory (2 GB with
-the default `--max-upload-mb 2048`).
+Loopback, one Blackhole p150b; client times include the upload. `whisper/serve_test.py` is the test client (`ident`,
+`robust`, `api`, `auth`, `burst`); `whisper/tools/pace_upload.py` sends an upload at a fixed rate. Run it in the
+container, for example `bash whisper/tools/cjob.sh 1800 "python3 /work/serve_test.py ident"`: it needs the container's
+Python packages and the fetched FLEURS sets, and the container shares the host's network, so its default URL
+`http://127.0.0.1:9000` reaches the server. `robust` also uses the prep environment and builds an upload one megabyte
+larger than the server's upload limit in memory (2 GB with the default `--max-upload-mb 2048`).
 
 **Utterance path** (FLEURS test sets, one client):
 
 | | English | Japanese |
 |---|---|---|
 | token ids against the in-process reference (`g28`) | 647 / 647 identical | 650 / 650 identical |
-| client-observed time, median / p95 | 17.7 / 22.0 ms | 19.3 / 24.7 ms |
-| pipeline time inside the server (`wall_ms`), median | 15.3 ms | 16.4 ms |
+| client-observed time, median / p95 (200 clips, three rounds) | 17.7 / 21.4 - 21.6 ms | 19.3 - 19.4 / 23.4 ms |
+| pipeline time inside the server (`wall_ms`), median | 15.0 ms | 16.2 - 16.3 ms |
 
-The 3 ms on top of the pipeline are HTTP framing (0.6 ms), multipart parsing (1.0 ms), audio decoding (1.1 ms) and
-response (0.2 ms). With 8 clients in parallel, utterance requests reach the card in the order in which their audio
-has been received and decoded (57 requests per second; the waiting time dominates). Lossless 16 kHz mono files
-reach the pipeline as exactly the samples `soundfile.read` gives, so the token ids are those of the batch tool,
-except that the server seeds the sampling fallback from the upload's bytes instead of the file name (the FLEURS test
-clips gave identical ids, table above). Start-up: about 15 s with compiled kernels,
-about 75 s the first time; the warm-up uses synthetic audio and covers every trace, so no request pays for
-compilation or trace capture. Memory about 4.6 GB; idle CPU below 1 %.
+The difference between client time and pipeline time is HTTP framing, multipart parsing, audio decoding and the
+response. With several clients at once, utterance requests reach the card in the order in which their audio has been
+received and decoded. Lossless 16 kHz mono files reach the pipeline as exactly the samples `soundfile.read` gives, so
+the token ids are those of the batch tool, except that the server empties a stock-phrase answer without speech and
+seeds the sampling fallback from the upload's bytes instead of the file name (all 1,297 FLEURS test clips gave
+identical ids). Start-up:
+10 - 15 s with compiled kernels, about 75 s the first time; the warm-up uses synthetic audio and covers every trace,
+so no request pays for compilation or trace capture. Memory: the server process about 4.4 GB, the prep helper
+0.1 - 1.3 GB; idle CPU below 1 %.
 
-**Long path, a 60-minute Japanese recording (not distributed)**, 16 kHz WAV, three runs each:
+**Long path, client time** (s, upload included; recovery on; one long job at a time). The rates are request-body
+rates: 117 MB/s is about what 1 GbE delivers, 11.7 MB/s about 100 Mbit/s. To repeat the English rows, with the test
+file of "Accuracy" below:
 
-| | recovery on | recovery off |
-|---|---|---|
-| client time | 4.69 - 4.73 s (about 765x real time) | 4.36 - 4.37 s |
-| windows / tokens | 204 / 14,014 | 195 / 13,894 |
+```bash
+bash whisper/tools/cjob.sh 300 "/opt/asr-prep/venv/bin/python -I /work/tools/av_encode.py /work/out/lt_en15m.wav /work/out/lt_en15m.ogg ogg libopus 32000"
+python3 whisper/tools/pace_upload.py http://127.0.0.1:9000 whisper/out/lt_en15m.ogg whisper/out/r.json --rate 11.7 language=en
+```
 
-Breakdown with recovery on: upload 0.15 s; decoding done after 0.35 - 0.38 s; first window on the card after
-0.26 - 0.29 s; VAD done after 1.28 - 1.31 s (7.2 - 7.4 CPU s); device worker busy 4.27 - 4.28 s (host features 0.34 s,
-timestamp passes 3.71 s, encoder and the rest of the window); device worker waiting for the helper 0.07 - 0.09 s.
-About 21 ms per window (encoder about 8 ms plus about 70 tokens at 145 us, and the host's features and window
-preparation between windows, during which the card is idle). The same audio in other formats,
-recovery on: FLAC / MP3 / M4A at 16 kHz 4.45 - 4.65 s; MP3 / M4A at 44.1 / 48 kHz stereo 4.66 - 4.86 s (card idle
-0.13 - 0.36 s); WAV at 44.1 / 48 kHz stereo 5.47 / 5.56 s (of which 0.8 s parsing the 600 MB upload). Every format
-gives the samples of plain PyAV + `AudioResampler` (checked: the same windows and text as with plain PyAV decoding).
+| file | unpaced | 117 MB/s | 11.7 MB/s |
+|---|---|---|---|
+| English test file (15.8 min, FLEURS), float32 WAV 60.7 MB, median of 3 | 1.137 | 1.176 | 5.288 |
+| the same as Ogg Opus 32 kbit/s mono (2.1 MB, `av_encode.py` above), median of 3 | 1.180 | 1.194 | 1.193 |
+| 74-minute Japanese test file (not distributed: a 60-minute recording followed by the first 14 minutes of the FLEURS-built Japanese test file), Ogg Opus 32 kbit/s mono 16 kHz, 16.15 MB, median of 3 | 5.552 | 5.547 | 5.567 |
+| the same as 16 kHz WAV, 142 MB, median of 3 | 5.405 | | |
+| 60-minute Japanese recording (not distributed), 16 kHz WAV, 115 MB, mean of 3 | 4.52 | 4.55 | 10.05 |
+| the same, `--stream-upload off` | 4.74 | 5.61 | 14.45 |
+| the same as 48 kHz stereo WAV, 690 MB, mean of 3 | 4.59 | 6.20 | 59.40 |
+| the same as FLAC 16 kHz (not streamed), mean of 3 | 4.57 | 5.08 | 10.00 |
+| the same as MP3 16 kHz (not streamed), mean of 3 | 4.51 | 4.98 | 9.45 |
 
-Utterance requests during the 60-minute job (400 requests of `serve_test.py ident --limit 200` started 1 s after
-it): ids identical; client time median / p95 / max 20.1 / 48.7 / 70.2 ms (en), 21.6 / 50.2 / 57.9 ms (ja); the long
-job took 7.73 s instead of 4.7 s. A 15-minute English file (FLEURS, below): 1.24 s with recovery, 1.16 s without.
+- English test file: the device worker is busy 1.00 - 1.03 s of it (56 windows); unpaced, the first window is on the card
+  0.08 - 0.09 s (WAV) and 0.12 - 0.13 s (Opus) after the request starts; at 11.7 MB/s the WAV upload takes 5.19 s, the first window
+  starts after 0.43 s and the VAD is done 0.07 s after the upload ends.
+- 74-minute Opus file: first window after 0.12 - 0.13 s, VAD done after 1.72 - 1.84 s, the device worker waiting for
+  the helper 0.14 - 0.16 s (WAV 0.08 s); the device worker is busy about 5.2 - 5.3 s for 258 windows, about 20 ms per
+  30-s window (encoder about 8 ms plus some 70 tokens of timestamp mode, and the host's features and window
+  preparation between windows, during which the card is idle). Decoded Opus gives slightly different windows than
+  the WAV (258 against 252); the rest of the difference to the WAV is the decoding of the audio before the first
+  VAD region and CPU contention.
+- 60-minute WAV at 11.7 MB/s: the first window starts 0.43 s after the request starts, the VAD ends 0.10 s after the
+  upload ends. Receiving the 690-MB upload into shared memory takes 2.0 - 2.5 s; peak memory above idle for it:
+  server +205 MB, helper +230 MB (with `--stream-upload off`: +1,525 / +900 MB).
+- The same 60-minute recording as Ogg Opus 32 kbit/s (13.7 MB): 4.69 s unpaced.
+- Every format gives the samples of plain PyAV + `AudioResampler`, and a streamed upload gives the response of the
+  same file sent complete (checked on the files above and on the format test files, unpaced and paced).
+
+Utterance requests during five back-to-back 74-minute Opus jobs (200 per language, `serve_test.py ident --limit 200`,
+two sessions): ids identical; client time median 38.2 - 39.5 ms (en) / 40.0 - 41.7 ms (ja), p95 50.6 - 51.1 /
+52.5 - 54.1 ms; one long job alone takes 5.56 - 5.57 s. Measured before the last two changes of the server (the
+no-speech rule of the utterance path and output tidying); not repeated since.
 
 **The timestamp pass on the card** costs little more per token than the default loop
 ([TIMESTAMP_RULES.md](TIMESTAMP_RULES.md)): 209.2 us (en) / 142.7 us (ja) against 202.1 / 139.5 us, plus 0.53 /
 0.48 ms per pass; driven by the host it took 1345 / 621 us per token.
 
 **For orientation**: faster-whisper (large-v3-turbo, fp16) on one V100 GPU behind an HTTP service took 24 - 26 s
-for the same 60-minute file in its fastest settings (beam 5 sequential, or beam 1 batched), 49 - 53 s with beam 1
+for the 60-minute recording in its fastest settings (beam 5 sequential, or beam 1 batched), 49 - 53 s with beam 1
 sequential, and 87 s with word timestamps (a different engine of that service). These are server-side processing times with different decoder settings
 (beam search, batching), so the work is not the same.
 
@@ -313,7 +465,7 @@ whole output, aligned to the concatenated references (English words / Japanese c
 a clip counts as dropped when the whole-file alignment assigns it fewer output units than 30 % of its reference
 length (matches, substitutions and insertions inside the clip count): a coverage measure, not word recall. "Alone" = every
 clip sent on its own through the utterance path. Error in % / dropped clips; one run each (the output is
-deterministic):
+deterministic); `tidy` on or off gives the same numbers on all 16 files:
 
 | set (clips dir) | `mk_longtest.py` arguments | alone | recovery off | recovery on |
 |---|---|---|---|---|
@@ -352,22 +504,38 @@ deterministic):
   or speech-span boundary by one 32-ms VAD window on three of these files (FLEURS ja dev, FLEURS ja train, Common
   Voice); their "recovery on" values are measured with the exact VAD, their "off" values are not re-measured.
 
+Ogg Opus at 32 kbit/s (`av_encode.py` as above) against the WAV, recovery on: FLEURS en test 5.23 % against 4.84 %,
+FLEURS ja test 5.01 % against 5.20 %, no clip dropped; the Opus versions put 1 (en) / 2 (ja) units into the long
+silences. On three Japanese test recordings with hard passages (not distributed) Opus cost 1.2 - 3.4 points of CER,
+mostly as inserted text; the same streams decoded with libopus instead of FFmpeg's decoder scored within about one
+point of FFmpeg's, inside the run-to-run spread of these files: most of the loss comes from the lossy encoding
+(decoding and resampling were not separated further).
+
 Cost of recovery: on 5 h of test audio 2.3 % more windows (973 instead of 951) and 0.8 % more tokens; on the
-60-minute recording about 0.34 s (8 %).
+60-minute recording 204 windows instead of 195.
 
 ## Limits
 
-- Utterance path: silence or noise alone returns a stock phrase, as the model does without VAD (the long path has
-  VAD; `mode=long` uses it for short audio too).
+- Utterance path: no VAD of its own. With the default `--utterance-vad phrase` silence gives an empty answer, but
+  noise and very short cuts can still return a few characters, and a stock phrase that was really spoken too quietly
+  for the VAD is emptied ("No speech on the utterance path"). `mode=long` puts short audio through the long path's
+  VAD.
 - Long path: segment-level timestamps only (no word timestamps), no previous-text conditioning, no prompt, no
   language detection, greedy decoding, no streaming of partial results. Speech that the VAD does not detect is not
-  transcribed. Processing starts once the upload has been received completely. Recovery decodes some audio a second
-  time: text can appear twice, or a correct text can be replaced by a longer one (`sparse`) or dropped (`phrase`
-  drops a window that is only a stock phrase, also a really spoken one).
+  transcribed. Recovery decodes some audio a second time: text can appear twice, or a correct text can be replaced
+  by a longer one (`sparse`) or dropped (`phrase` drops a window that is only a stock phrase, also a really spoken
+  one). `tidy` leaves partial repetitions between windows that do not overlap in time, drops a really spoken
+  repetition when it overlaps a recovery segment in time, and its dropping of repeated recovery segments was checked
+  against a reference on one response only.
 - SRT and WebVTT text is not escaped: a transcript that contains `-->`, `<`, `&` or an empty line gives an invalid
   subtitle file.
+- Stereo is mixed differently on the two paths: the mean of the channels on the utterance path, FFmpeg's
+  unnormalised mix (louder) on the long path, so the same stereo file reaches the card at different levels.
+- Upload streaming was tested on loopback with a paced client only, not with real network clients. Ogg Opus was
+  tested with files made by libopus through PyAV; other encoders and recordings from real applications were not tested.
 - One item on the card at a time; others wait in a queue. Long jobs were tested with up to two at once (results
-  identical to their solo runs); recordings near the 4-h limit were not tested.
+  identical to their solo runs); recordings near the 4-h limit were not tested. The helper's memory was followed over
+  36 requests, not beyond.
 - The recovery thresholds were chosen on a limited set of recordings (above).
 - If the process holding the lock on the host is killed, the server in the container keeps running without the
   lock; stop it with `serve.sh stop` before running device jobs.
@@ -376,10 +544,10 @@ Cost of recovery: on 5 h of test audio 2.3 % more windows (973 instead of 951) a
   of them is alive, and `stop`, when its own container runs no server, ends them. Do not use `serve.sh` of a second
   checkout while another checkout's server or service runs.
 - Meant for a trusted network. There are no time-outs on requests or uploads: a client that sends slowly, or stops
-  sending, keeps its connection and its memory for as long as it stays connected. Limits are checked after part of
-  their cost is paid: a form field is read completely before its size limit is checked, and an utterance upload is
-  received and decoded before the queue limit is checked. Errors other than the HTTP ones pass the exception's text
-  to the client.
+  sending, keeps its connection and its memory (and a long job its shared memory) for as long as it stays connected.
+  Limits are checked after part of their cost is paid: a form field is read completely before its size limit is
+  checked, audio is decoded before its duration is checked, and an upload is received and decoded before the queue
+  limit is checked. Errors other than the HTTP ones pass the exception's text to the client.
 - An audio-prep helper that stops reading its input (hung, or stopped) blocks the server's event loop: no request is
   answered, `/health` included, until the helper is killed (it is then started again). A helper that dies is started
   again, within a limit on restarts; a failed first start is not retried.
