@@ -34,9 +34,18 @@ def multipart(fields, files):
     return f"multipart/form-data; boundary={b}", out.getvalue()
 
 
+def check_url(url):
+    """this client speaks plain HTTP only: anything but an http:// URL with a host is refused (never sent as plain
+    HTTP to the port of an https:// URL)"""
+    u = urllib.parse.urlparse(url)
+    if u.scheme != "http" or not u.hostname:
+        raise ValueError(f"only http://host[:port] URLs are supported, not {url[:80]!r} (this client has no TLS)")
+    return u
+
+
 class Client:
     def __init__(self, url, key=None):
-        u = urllib.parse.urlparse(url)
+        u = check_url(url)
         self.host, self.port, self.key = u.hostname, u.port or 80, key
         self.conn = None
 
@@ -584,4 +593,8 @@ if __name__ == "__main__":
     ap.add_argument("--upload-limit-mb", type=float, default=2048, help="robust: the server's --max-upload-mb")
     ap.add_argument("--max-audio-s", type=float, default=14400, help="robust: the server's --max-audio-s")
     a = ap.parse_args()
+    try:
+        check_url(a.url)
+    except ValueError as e:
+        ap.error(f"--url: {e}")
     sys.exit({"ident": ident, "robust": robust, "auth": auth, "burst": burst, "api": api}[a.mode](a))

@@ -112,7 +112,7 @@ Entry points built on the pipeline:
 - `whisper/tools/trace_ring_sim/two.py` — -
 - `whisper/tools/val6_env.sh` — accuracy runs on the six FLEURS sets (test / validation / train, ja and en) with environment settings for the run;
 - `whisper/tools/validate.sh` — validate.sh [stress] [sets] [ts] [six]  the checks every change of this project had to pass, on this tree (/work)
-- `whisper/tools/validate_inner.sh` — validate_inner.sh <part>     runs inside the container (started by validate.sh through dev_batch.sh)
+- `whisper/tools/validate_inner.sh` — validate_inner.sh <part> <output dir>     runs inside the container (started by validate.sh through dev_batch.sh)
 - `whisper/wt/ev/ana.py` — Held-out evaluation of one clip set: error rates (normalisation of /work/eval_sets.py), paired differences against
 - `whisper/wt/ev/ana_all500.sh` — keep_en_script vs keep_en_100 on all clips of each held-out set (no float32 reference needed)
 - `whisper/wt/ev/ana_ev.sh` — held-out analyses for keep_en_script (EV_MAIN=es) and keep_en_100 on the fresh LibriSpeech sample (EV_MAIN=k100)

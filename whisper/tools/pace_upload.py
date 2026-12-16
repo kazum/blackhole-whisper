@@ -1,7 +1,8 @@
 """pace_upload.py URL FILE OUT.json [options] [field=value ...]   multipart upload to serve.py at a fixed rate (stdlib only).
 
 Sends POST /v1/audio/transcriptions over a plain socket with the body paced as a network link would deliver it, to see
-how the server overlaps processing with the upload (docs/SERVER.md, "Upload processed while it arrives"):
+how the server overlaps processing with the upload (docs/SERVER.md, "Upload processed while it arrives"). Plain HTTP
+only: a URL that is not http://host[:port] is refused (no TLS; a key is never sent in clear text to an https:// URL).
   --rate R             MB/s of request body: 117 = about 1 GbE, 11.7 = about 100 Mbit/s; 0 = unpaced (default)
   --fmt F              response_format (default verbose_json; "" sends none)
   --key K              bearer token (default: environment ASR_API_KEY)
@@ -88,6 +89,9 @@ def main():
         print(__doc__)
         sys.exit(0 if a and a[0] in ("-h", "--help") else 2)
     url, path, out = a[0], a[1], a[2]
+    u = urlparse(url)
+    if u.scheme != "http" or not u.hostname:
+        sys.exit(f"pace_upload.py: only plain http://host[:port] URLs are supported (no TLS), not {url!r}")
     opt = dict(rate=0.0, chunked=False, stall_at=None, stall_s=0.0, disconnect_at=None, fmt="verbose_json",
                sndbuf=262144, key=os.environ.get("ASR_API_KEY"))
     fields, i = [], 3
@@ -118,7 +122,6 @@ def main():
         fields.insert(0, f"response_format={opt['fmt']}")
     ct, pieces = parts(fields, path)
     total = sum(len(p) for p in pieces)
-    u = urlparse(url)
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, opt["sndbuf"])
     s.connect((u.hostname, u.port or 80))

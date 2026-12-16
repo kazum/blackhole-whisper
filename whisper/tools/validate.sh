@@ -8,20 +8,33 @@
 #                     identity (card-driven = host-driven ids and stop), all FLEURS test clips of both languages (about
 #                     10 minutes)
 #   six             : all six FLEURS sets (test, validation, train; both languages), ids against g28
-# Needs /work/fleurs_ja and /work/fleurs_en (six: also the _dev and _train directories; docs/SETUP.md). Results go to
-# whisper/out/. Every batch runs under dev_batch.sh: look for "GUARD card healthy after the job" after each.
+# Needs /work/fleurs_ja and /work/fleurs_en (six: also the _dev and _train directories; docs/SETUP.md). Every run
+# writes into a new directory whisper/out/validate/<date>-<time>-<pid>/<part>/ (outputs and logs of each stage); no
+# stage reads a file of an earlier run. Every batch runs under dev_batch.sh, which fails on a non-zero exit, a
+# time-out or a card that is unhealthy after the job.
+# Exit status: 0 only if every part passed; otherwise 1 (the parts after a failed one still run). The last line is
+# "VALIDATE PASS ..." or "VALIDATE FAIL: <parts>".
 # The reference ids were produced on a Blackhole p150b with the tt-metal build named in docs/SETUP.md.
 HERE=$(cd "$(dirname "$0")" && pwd)
-mkdir -p "$HERE/../out"      # on the host, before the container (root) would create it: serve.sh writes its log there
+mkdir -p "$HERE/../out/validate" || exit 1    # on the host, before the container (root) would create it: serve.sh writes its log there
+RUN=$(date +%Y%m%d-%H%M%S)-$$
+mkdir "$HERE/../out/validate/$RUN" || { echo "VALIDATE FAIL: cannot make a new output directory"; exit 1; }
 [ $# -eq 0 ] && set -- stress sets ts
 for part in "$@"; do
   case "$part" in
-    stress) bash "$HERE/dev_batch.sh" 1500 "bash /work/tools/validate_inner.sh stress1"
-            bash "$HERE/dev_batch.sh" 1500 "bash /work/tools/validate_inner.sh stress2";;
-    sets)   bash "$HERE/dev_batch.sh" 1500 "bash /work/tools/validate_inner.sh sets";;
-    ts)     bash "$HERE/dev_batch.sh" 1500 "bash /work/tools/validate_inner.sh ts";;
-    six)    bash "$HERE/dev_batch.sh" 1500 "bash /work/tools/validate_inner.sh six_ja"
-            bash "$HERE/dev_batch.sh" 1500 "bash /work/tools/validate_inner.sh six_en";;
-    *) echo "unknown part $part (stress | sets | ts | six)"; exit 1;;
+    stress) inner="stress1 stress2";;
+    sets|ts) inner=$part;;
+    six) inner="six_ja six_en";;
+    *) echo "unknown part $part (stress | sets | ts | six)"; exit 2;;
   esac
 done
+FAILED=""
+for part in "$@"; do
+  case "$part" in stress) inner="stress1 stress2";; six) inner="six_ja six_en";; *) inner=$part;; esac
+  for p in $inner; do
+    mkdir "$HERE/../out/validate/$RUN/$p" || { FAILED="$FAILED $p"; continue; }
+    bash "$HERE/dev_batch.sh" 1500 "bash /work/tools/validate_inner.sh $p /work/out/validate/$RUN/$p" || FAILED="$FAILED $p"
+  done
+done
+if [ -z "$FAILED" ]; then echo "VALIDATE PASS ($*; outputs in whisper/out/validate/$RUN)"; exit 0; fi
+echo "VALIDATE FAIL:$FAILED (outputs in whisper/out/validate/$RUN)"; exit 1

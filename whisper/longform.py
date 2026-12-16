@@ -381,8 +381,10 @@ class SeekerX(Seeker):
                             units.append([x, y])
                     g["sparse"][i] = []
                     pad = int(sp["pad"] * SR)
-                    for x, y in units:
-                        self.queue.append(_Run(max(a, x - pad), min(b, y + pad), "sparse", key=i))
+                    for x, y in units:                   # (inside the region, which lies inside the audio: a segment's
+                        # end may name a time past the region's end, and a raw speech span may end within pad of the
+                        # file's end)
+                        self.queue.append(_Run(max(a, x - pad, g["lo"]), min(b, y + pad, g["hi"]), "sparse", key=i))
             return True
         if st == "sparse":
             out = []
@@ -615,12 +617,23 @@ def _ts(t, sep):
     return f"{h:02d}:{m:02d}:{s:02d}{sep}{ms:03d}"
 
 
+def cue_text(t, vtt):
+    """a cue's text that cannot end the cue or be read as a timing line or a tag: line breaks kept but no empty line
+    (an empty line ends a cue), "-->" written as "->" (SRT) / "--&gt;" (WebVTT), and in WebVTT "<" as "&lt;" (a tag
+    otherwise). "&" is left as it is (a WebVTT parser keeps an "&" that is not a character reference)."""
+    t = "\n".join(x for x in t.replace("\r\n", "\n").replace("\r", "\n").split("\n") if x.strip())
+    if vtt:
+        return t.replace("<", "&lt;").replace("-->", "--&gt;")
+    return t.replace("-->", "->")
+
+
 def subtitles(segments, vtt):
-    """SRT (vtt=False) or WebVTT text; segments with empty text are left out (cue numbers stay consecutive)."""
+    """SRT (vtt=False) or WebVTT text; segments with empty text are left out (cue numbers stay consecutive); cue text
+    through cue_text()."""
     lines = ["WEBVTT", ""] if vtt else []
     k = 0
     for s in segments:
-        t = s["text"].strip()
+        t = cue_text(s["text"].strip(), vtt)
         if not t:
             continue
         k += 1

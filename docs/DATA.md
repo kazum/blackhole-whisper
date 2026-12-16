@@ -16,7 +16,7 @@ marked otherwise; check the source before you redistribute anything.
 
 | set | used for | fetched by | licence |
 |---|---|---|---|
-| FLEURS `en_us`, `ja_jp` (test, validation, train) | all timing and the six-set accuracy runs; reference ids | `whisper/fetch_fleurs.py` (`google/fleurs`, branch `refs/convert/parquet`, not pinned) | CC BY 4.0 (licence tag of the dataset card, read on 2026-12-16) |
+| FLEURS `en_us`, `ja_jp` (test, validation, train) | all timing and the six-set accuracy runs; reference ids | `whisper/fetch_fleurs.py` (`google/fleurs`, branch `refs/convert/parquet`, not pinned; the script prints the commit it read) | CC BY 4.0 (licence tag of the dataset card, read on 2026-12-16) |
 | LibriSpeech test-other | held-out evaluation | `whisper/wt/ho/fetch.py`, `prep_sets.py`; second sample `wt/ev/prep_ls2.py` (via `hf-audio/esb-datasets-test-only-sorted`) | CC BY 4.0 (openslr.org/12) |
 | VoxPopuli (English, test) | held-out evaluation, the stock-phrase guard | same | CC0 for the data (VoxPopuli repository), with the European Parliament's legal notice for the raw recordings |
 | AMI (test) | held-out evaluation | same | CC BY 4.0 (AMI corpus licence page) |

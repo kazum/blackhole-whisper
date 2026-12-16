@@ -26,7 +26,7 @@ Paths (decided from FFmpeg's own view of the file: codec, rate, layout, first pa
 GrowOgg: Ogg Opus from an upload that is still arriving (prep_helper grow jobs), read by FFmpeg as a stream.
 Anything unexpected falls back to "pyav" (same samples, just not faster); decode_fast never changes what is decoded.
 """
-import json, mmap, os, queue, struct, subprocess, sys, threading, time
+import json, mmap, os, queue, struct, subprocess, sys, threading, time, zlib
 
 OPUS_NICE = 10                  # Opus worker processes run at this niceness (set before their imports): they yield to the
                                 # server, the helper's VAD and the coordinating decoder process, and their start-up (a
@@ -219,16 +219,30 @@ class Source:
 
     # ---- "pyav" in a decoder process ----------------------------------------------------------------------------------
     opus_hold_s = None                                   # (tests) OPUS_HOLD_S for this job's decoder process
+    opus_stall_s = None                                  # (tests) OPUS_STALL_S for this job's decoder process
+    aborted = False
+
+    def abort(self):
+        """(another thread: the job was cancelled) end the decoder process now, so that a read of its pipe in the job's
+        thread ends (with an error); the job thread's close() reaps it. No effect on paths without a decoder process."""
+        self.aborted = True
+        ch = self.child
+        if ch is not None:
+            _abort(ch)
 
     def _opus_par(self):
         extra = dict(mode="opus", workers=self.opus_workers)
         if self.opus_hold_s is not None:
             extra["hold_s"] = self.opus_hold_s
+        if self.opus_stall_s is not None:
+            extra["stall_s"] = self.opus_stall_s
         yield from self._pyav_proc(extra, defer_s=OPUS_REPL_S)
         threading.Thread(target=prestart, daemon=True, name="decode-prestart").start()
 
     def _pyav_proc(self, extra=None, defer_s=None):
         self.child = ch = _take(defer_s)
+        if self.aborted:                                 # (abort() came before the process was taken)
+            _abort(ch)
         msg = dict(path=f"/proc/{os.getpid()}/fd/{self.f.fileno()}", threads=self.threads, **(extra or {}))
         ch.stdin.write((json.dumps(msg) + "\n").encode())
         ch.stdin.flush()
@@ -481,6 +495,9 @@ class GrowSource:
 
     def close(self):
         pass
+
+    def abort(self):
+        pass                                             # (no process: a cancelled job's input wait ends by itself)
 
     def chunks(self):
         return self._pcm16k() if self.path == "pcm16k" else self._pcm()
@@ -783,32 +800,68 @@ OPUS_SWITCH_S = 0.0005          # the decoder process's GIL switch interval whil
                                 # the demuxing thread would hold back the threads that move the pieces' results)
 
 
+OPUS_STALL_S = 30.0             # a worker with a piece outstanding (or the planner, once the whole input is there) that has
+                                # used no CPU time and sent nothing for this long is taken as stopped: the parallel path
+                                # gives up (the plain path from the start, same samples). A worker's piece never waits for
+                                # upload bytes (its packets come with it), so a slow upload cannot set it off; a slow or
+                                # starved worker uses CPU time, so it cannot either
+
+
+class _Truncated(EOFError):
+    """a record pipe ended inside a record (its writer died or stopped writing in the middle)"""
+
+
+def _wall(f, b):
+    """all of b to the file object f: a raw (unbuffered) pipe may take only a part, then the rest is written again;
+    nothing taken is an error (never a silently shorter record)"""
+    mv = memoryview(b).cast("B")
+    while len(mv):
+        k = f.write(mv)
+        if k is None or k <= 0:
+            raise OSError(f"short write ({k})")
+        mv = mv[k:]
+
+
 def _wrec(f, kind, body):
-    f.write(kind + struct.pack("<Q", len(body)))
-    f.write(body)
+    _wall(f, kind + struct.pack("<Q", len(body)))
+    _wall(f, body)
 
 
 def _rrec(fd):
-    """(kind, body bytes) from a pipe fd, or (None, None) at EOF"""
+    """(kind, body bytes) from a pipe fd, or (None, None) at EOF before a record; _Truncated at EOF inside one"""
     h = _readn(fd, 9)
     if h is None:
         return None, None
     n = struct.unpack("<Q", h[1:])[0]
     b = _readn(fd, n) if n else b""
     if b is None:
-        return None, None
+        raise _Truncated(f"record {h[:1]!r}: end of the pipe before its {n} bytes")
     return h[:1], b
 
 
 def _readn(fd, n):
+    """exactly n bytes; None at EOF before the first byte; _Truncated at EOF after a part"""
     buf = bytearray(n)
     mv, got = memoryview(buf), 0
     while got < n:
         k = os.readv(fd, [mv[got:]])
         if k == 0:
+            if got:
+                raise _Truncated(f"end of the pipe after {got} of {n} bytes")
             return None
         got += k
     return bytes(buf)
+
+
+def _cpu_ticks(pid):
+    """user + system CPU time (clock ticks) of a process, or None if it is gone"""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            s = f.read()
+        x = s[s.rindex(b")") + 2:].split()
+        return int(x[11]) + int(x[12])
+    except (OSError, ValueError, IndexError):
+        return None
 
 
 def _pack_packets(pk):
@@ -1206,6 +1259,12 @@ class OpusPar:
         self.held = threading.Event()                    # the head has handed on OPUS_HOLD_S (or the job is closing)
         self.head_pos = 0                                # samples the head has handed on
         self.hold_s = None                               # (tests) OPUS_HOLD_S for this job
+        self.stall_s = None                              # (tests) OPUS_STALL_S for this job
+        # per worker (under cv): tasks sent, results received, its input closed by _send (an end of its output before
+        # that, or with tasks outstanding, is a failure); progress marks for the stall check
+        self.sent, self.got, self.sin_closed = [0] * workers, [0] * workers, [False] * workers
+        self.p_recs = 0                                  # planner records received
+        self.marks = {}
 
     def go(self):
         if not self.held.is_set():
@@ -1269,11 +1328,13 @@ class OpusPar:
                 k, r = _rrec(fd)
                 if k is None:
                     raise RuntimeError("planner ended")
+                self.p_recs += 1
                 if k == b"T":
                     t = json.loads(r)
                     _, blob = _rrec(fd)
                     if blob is None:
                         raise RuntimeError("planner ended")
+                    self.p_recs += 1
                     if not started:
                         with self.ctl_lock:
                             if self._hstop.is_set():
@@ -1375,8 +1436,12 @@ class OpusPar:
                 if x is None:
                     break
                 t, blob = x
+                with self.cv:
+                    self.sent[w] += 1                    # (before the write: outstanding as soon as it may arrive)
                 _wrec(p.stdin, b"T", json.dumps(t).encode())
                 _wrec(p.stdin, b"P", blob)
+            with self.cv:
+                self.sin_closed[w] = True
             p.stdin.close()
         except (OSError, ValueError):
             self._stop("worker pipe")
@@ -1386,7 +1451,11 @@ class OpusPar:
         try:
             while True:
                 k, r = _rrec(fd)
-                if k is None:
+                if k is None:                            # its output ended: clean only after its input was closed
+                    with self.cv:                        # and every task sent to it was answered
+                        clean = self.sin_closed[w] and self.got[w] >= self.sent[w]
+                    if not clean:
+                        self._stop(f"worker {w} ended")
                     return
                 _, S = _rrec(fd)
                 _, G = _rrec(fd)
@@ -1395,13 +1464,35 @@ class OpusPar:
                     raise RuntimeError("worker ended")
                 r = json.loads(r)
                 with self.cv:
+                    self.got[w] += 1
                     self.res[r["j"]] = (r, S, G, O)
                     self.cv.notify_all()
-        except BaseException:  # noqa
-            self._stop("worker ended")
+        except BaseException:  # noqa  (also _Truncated: it ended inside a record)
+            self._stop(f"worker {w} ended")
+
+    def _stalled(self):
+        """(under cv, while the consumer waits for a piece) the reason if a worker with tasks outstanding, or the planner
+        once the whole input is there, has made no progress (no CPU time, no record) for OPUS_STALL_S; else None"""
+        lim = OPUS_STALL_S if self.stall_s is None else self.stall_s
+        now = time.monotonic()
+        busy = [(f"worker {w}", p, self.sent[w] > self.got[w], (self.got[w], self.sent[w]))
+                for w, p in enumerate(self.procs)]
+        pl = self.planner
+        if pl is not None:
+            busy.append(("planner", pl, self.n_pieces is None and (not self.job.get("grow") or bool(self.job.get("end"))),
+                         self.p_recs))
+        for name, p, waits, recs in busy:
+            mark = (p.pid, _cpu_ticks(p.pid), recs)
+            last = self.marks.get(name)
+            if not waits or last is None or last[0] != mark:
+                self.marks[name] = (mark, now)
+            elif now - last[1] > lim:
+                return f"{name} stalled"
+        return None
 
     def chunks(self):
         emitted = 0
+        crc = 0                                          # CRC-32 of the samples handed on (checked on a fallback)
         try:
             threading.Thread(target=self._pread, daemon=True, name="opus-pread").start()
             # the head, as the plain path decodes it, capped at the stop once one is chosen
@@ -1416,6 +1507,7 @@ class OpusPar:
                     if stp is not None and emitted + len(y) > stp[2]:
                         y = y[:max(0, stp[2] - emitted)]
                     if len(y):
+                        crc = zlib.crc32(np.ascontiguousarray(y, np.float32), crc)
                         yield y
                         emitted += len(y)
                         self.head_pos = emitted
@@ -1441,7 +1533,11 @@ class OpusPar:
                             del self.res[k]
                         while not (self.fail is not None or (self.n_pieces is not None and j >= self.n_pieces)
                                    or j in self.res):
-                            self.cv.wait()
+                            self.cv.wait(1.0)            # (a worker's end sets fail; a stopped one: _stalled)
+                            if self.fail is None and j not in self.res:
+                                why = self._stalled()
+                                if why is not None:
+                                    self.fail = why
                         if self.fail is not None or j not in self.res:
                             break                        # failed, or all pieces done
                         r, S, G, O = self.res.pop(j)
@@ -1457,6 +1553,7 @@ class OpusPar:
                         break
                     y = np.frombuffer(S, np.float32)
                     if len(y):
+                        crc = zlib.crc32(y, crc)
                         yield y
                         emitted += len(y)
                     prev = (r["M0"] + len(y), O)
@@ -1473,13 +1570,22 @@ class OpusPar:
         self.stats["fallback"] = self.fail
         print(f"decode_fast: opus parallel path stopped ({self.fail}); sequential from sample {emitted}",
               file=sys.stderr, flush=True)
-        skip = emitted
+        # the samples already handed on must be the plain path's: otherwise an error, never a mixture of the two
+        skip, chk = emitted, 0
         for a in self.seq():
-            if skip >= len(a):
-                skip -= len(a)
-                continue
-            yield a[skip:] if skip else a
-            skip = 0
+            if skip:
+                k = min(skip, len(a))
+                chk = zlib.crc32(np.ascontiguousarray(a[:k], np.float32), chk)
+                skip -= k
+                if skip == 0 and chk != crc:
+                    raise RuntimeError(f"opus parallel path: the {emitted} samples handed on differ from the plain "
+                                       "path's")
+                if k == len(a):
+                    continue
+                a = a[k:]
+            yield a
+        if skip and emitted:
+            raise RuntimeError(f"opus parallel path: {emitted} samples handed on, the plain path has fewer")
 
 
 class GrowOgg:
@@ -1510,7 +1616,10 @@ class GrowOgg:
 
     _records = Source._records
     go = Source.go
+    abort = Source.abort
+    aborted = False
     opus_hold_s = None
+    opus_stall_s = None
 
     def close(self):
         if self.child is not None:
@@ -1520,11 +1629,15 @@ class GrowOgg:
     def chunks(self):
         gin = self.gin
         self.child = ch = _take(OPUS_REPL_S)
+        if self.aborted:
+            _abort(ch)
         with gin.cv:
             a0, e0 = gin.in_avail, gin.in_eof
         msg = dict(path=self.fpath, threads=self.threads, mode="opus", grow=True, workers=self.workers, avail=a0, end=e0)
         if self.opus_hold_s is not None:
             msg["hold_s"] = self.opus_hold_s
+        if self.opus_stall_s is not None:
+            msg["stall_s"] = self.opus_stall_s
         ch.stdin.write((json.dumps(msg) + "\n").encode())
         ch.stdin.flush()
 
@@ -1634,6 +1747,21 @@ def _end(p, term=False):
     except OSError:
         pass
     p.wait()
+
+
+def _abort(p):
+    """(a cancelled job, another thread) SIGTERM to a decoder process (an Opus job's process then ends and reaps its
+    workers itself), SIGKILL if it has not ended 2 s later (e.g. stopped); the job thread's close() reaps it"""
+    def run():
+        try:
+            p.terminate()
+            try:
+                p.wait(2.0)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        except OSError:
+            pass
+    threading.Thread(target=run, daemon=True, name="decode-abort").start()
 
 
 def prestart():
@@ -1813,7 +1941,10 @@ def _serve_opus(m, put, name):
                     hdr = os.pread(rd.fd, scan.open_end, 0)
                 head = scan.head
             else:
-                hdr, head = _ogg_hdr(f)
+                # a file object of its own (own offset): reading the header through f would move the position under
+                # the open container c, whose next buffer refill would then read the file's start again
+                with open(m["path"], "rb") as fh:
+                    hdr, head = _ogg_hdr(fh)
             if hdr is not None and head is not None:
                 job = dict(path=m["path"])
                 with lock:
@@ -1822,6 +1953,8 @@ def _serve_opus(m, put, name):
                     op = OpusPar(c, hdr, head["pre_skip"], seq, W, job)
                     if m.get("hold_s") is not None:
                         op.hold_s = float(m["hold_s"])
+                    if m.get("stall_s") is not None:
+                        op.stall_s = float(m["stall_s"])
                     ops.append(op)
                     if state.get("go"):
                         op.go()
@@ -1855,7 +1988,10 @@ def _serve_opus(m, put, name):
 if __name__ == "__main__" and sys.argv[1:2] == ["--opus-worker"]:
     import signal
     signal.signal(signal.SIGINT, signal.SIG_IGN)
-    _opus_worker()
+    try:
+        _opus_worker()
+    except _Truncated:                                  # its input ended inside a record (the decoder process went away)
+        pass
 elif __name__ == "__main__" and sys.argv[1:2] == ["--opus-planner"]:
     import signal
     signal.signal(signal.SIGINT, signal.SIG_IGN)

@@ -132,6 +132,14 @@ class PrepClient:
                 h(ev, fd)
             except Exception as e:  # noqa
                 self.log(f"ERR prep event handler: {type(e).__name__}: {e}")
+                if ev.get("ev") in FINAL and ev.get("ev") != "error":
+                    # the handler is no longer registered: no later event would reach it, so the request is answered
+                    # with an error now
+                    try:
+                        h(dict(ev="error", id=ev.get("id"), status=500,
+                               message=f"server error on the helper's {ev.get('ev')!r} event ({type(e).__name__})"), None)
+                    except Exception as e2:  # noqa
+                        self.log(f"ERR prep event handler (error event): {type(e2).__name__}: {e2}")
         rc = proc.wait()
         with self.lock:
             self.alive = False

@@ -132,6 +132,17 @@ def session(threads):
     return onnxruntime.InferenceSession(MODEL_PATH, providers=["CPUExecutionProvider"], sess_options=o)
 
 
+def pwrite_all(fd, b, off):
+    """all of b at offset off (os.pwrite may write less than asked: the rest is written again; nothing written is an
+    error, never a silently shorter write)"""
+    mv, p = memoryview(b).cast("B"), 0
+    while p < len(mv):
+        k = os.pwrite(fd, mv[p:], off + p)
+        if k <= 0:
+            raise OSError(f"short write to the PCM file ({p} of {len(mv)} bytes)")
+        p += k
+
+
 # ---- gain normalisation (whole array) --------------------------------------------------------------------------------
 def limit(a):
     """the decoded samples limited to full scale [-1, 1] (before anything uses them; a decoder can overshoot, e.g.
@@ -381,7 +392,8 @@ class Job:
 
     # ---- PCM file -----------------------------------------------------------------------------------------------
     def _grow(self, need):
-        cap = max(need, int(self.cap * 1.5) + 60 * SR)
+        # (never beyond what the length limit can need: more samples than max_s end the job, 413)
+        cap = max(need, min(int(self.cap * 1.5) + 60 * SR, int(self.max_s * SR * 1.02) + 2 * SR))
         os.ftruncate(self.pcm_fd, cap * 4)
         self.cap = cap
         self.maps.append(mmap.mmap(self.pcm_fd, cap * 4, prot=mmap.PROT_READ))
@@ -436,6 +448,12 @@ class Job:
             p += len(b)
         return b"".join(out)
 
+    def abort(self):
+        """(the helper's input thread, after cancelled was set) end a decoder process the job thread may be blocked on"""
+        src = getattr(self, "src", None)
+        if src is not None:
+            src.abort()
+
     # ---- decoding (job thread) ----------------------------------------------------------------------------------
     def run(self):
         try:
@@ -477,7 +495,9 @@ class Job:
                 return
             except Exception as e:  # noqa
                 return self.fail(415, f"could not decode the audio file: {str(e)[:160]}")
-            self.src = src                               # (go(): the first region is known)
+            self.src = src                               # (go(): the first region is known; abort(): cancel)
+            if self.cancelled:                           # (a cancel that came before src was set)
+                src.abort()
             try:
                 meta = src.meta
                 est = meta["est_s"]
@@ -504,7 +524,7 @@ class Job:
                         raise OverflowError
                     if n0 + len(a) > self.cap:
                         self._grow(n0 + len(a))
-                    os.pwrite(self.pcm_fd, a.tobytes(), n0 * 4)
+                    pwrite_all(self.pcm_fd, a.tobytes(), n0 * 4)     # complete (or an error) before n_dec moves
                     with self.cv:
                         self.n_dec = n0 + len(a)
                         self.cv.notify_all()
@@ -559,7 +579,8 @@ class Job:
         emit(dict(ev="decoded", id=self.id, n=n, decode_s=dt, t=time.monotonic(), clipped=self.clipped))
 
     def _start_vad(self):
-        target = self._vad_seq if self.sequential else self._vad if self.vad else self._novad
+        # vad_filter=false wins over vad_sequential (a diagnostic of the VAD): no VAD, one region, as the server labels it
+        target = self._novad if not self.vad else self._vad_seq if self.sequential else self._vad
         threading.Thread(target=self._guarded(target), daemon=True, name=f"vad-{self.id}").start()
 
     def _guarded(self, fn):
@@ -971,6 +992,7 @@ class Helper:
                     with j.cv:
                         j.cancelled = True
                         j.cv.notify_all()
+                    j.abort()                            # (a job thread blocked in a read of its decoder process)
 
     def rnn_get(self):
         with self.rnn_lock:

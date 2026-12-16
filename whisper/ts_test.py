@@ -19,6 +19,9 @@ Modes (each builds the pipeline as sram_whisper.py / serve.py do: Japanese and E
            ts_offline.py real=<file> replays against the integer model (--npz <file>).
 Clips: --clips-ja / --clips-en (directories with meta.json, default /work/fleurs_ja and /work/fleurs_en), --first,
 --n (per language). --langs ja,en. Every mode prints a SUMMARY / LONG line; BAD lines name differences.
+--expect ja=650,en=647 (shadow / ident / inter): the number of clips each language must have run; without it, at
+least one per language. A run that checked nothing (no clip, no window, no token in the shadow statistics) fails.
+Exit status 0 only with "TS_TEST <mode> PASS".
 Examples:
   python3 /work/ts_test.py shadow --n 650                   (all FLEURS test clips, both languages; about 5 minutes)
   python3 /work/ts_test.py ident --n 650
@@ -50,6 +53,7 @@ ap.add_argument("--out", help="long: write windows / segment ids as JSON")
 ap.add_argument("--ref", help="long: compare with a JSON written by --out (or of the same structure)")
 ap.add_argument("--npz", help="record: output file")
 ap.add_argument("--jsonl", help="shadow / ident: one line per clip")
+ap.add_argument("--expect", help="shadow / ident / inter: clips each language must have run, e.g. ja=650,en=647")
 a = ap.parse_args()
 # the module reads TS_RULES at import
 os.environ["TS_RULES"] = "shadow" if a.mode == "shadow" else "card"
@@ -61,7 +65,10 @@ import sram_whisper as SW
 import ts_rules as TR
 
 SR = 16000
+if a.n < 1:
+    sys.exit("ts_test.py: --n must be at least 1 (no clip would be run)")
 LANGS = a.langs.split(",")
+EXPECT = {k: int(v) for k, v in (x.split("=") for x in a.expect.split(","))} if a.expect else {}
 CLIPS = dict(ja=a.clips_ja, en=a.clips_en)
 KEEP = dict(ja=a.keep_ja, en=a.keep_en)
 
@@ -136,8 +143,12 @@ def pairs(w):
         rows.append(r)
         if out:
             out.write(json.dumps(r) + "\n")
+    ok = True
     for l in LANGS:
         rs = [r for r in rows if r["lang"] == l]
+        if not rs or (l in EXPECT and len(rs) != EXPECT[l]):
+            print(f"BAD {l}: {len(rs)} clips run, expected {EXPECT.get(l, 'at least 1')}", flush=True)
+            ok = False
         s, c = fit([r["tokens"] for r in rs], [r["ms"] for r in rs])
         sh, ch = fit([r["tokens_host"] for r in rs], [r["ms_host"] for r in rs])
         print(f"SUMMARY {a.mode} {l}: clips {len(rs)}, ids and stop identical to the host-driven pass on "
@@ -151,8 +162,13 @@ def pairs(w):
         print(f"SUMMARY shadow per token: {json.dumps(st)}", flush=True)
         for b in bad:
             print(f"BAD {json.dumps(b)}", flush=True)
-        return all(r["same"] for r in rows) and not bad and st.get("layout_mismatch", 0) == 0
-    return all(r["same"] for r in rows)
+        if not st.get("tokens"):
+            print("BAD shadow: no token was checked (empty statistics)", flush=True)
+            ok = False
+        if any(st.get(k, 0) for k in ("choice_mismatch", "state_mismatch", "model_mismatch", "layout_mismatch")):
+            ok = False
+        return ok and bool(rows) and all(r["same"] for r in rows) and not bad
+    return ok and bool(rows) and all(r["same"] for r in rows)
 
 
 # ---- inter -----------------------------------------------------------------------------------------------------------
@@ -190,7 +206,12 @@ def inter(w):
     print(f"SUMMARY inter: {len(seq)} items, {steps} token steps, {time.perf_counter() - t0:.1f} s: timestamp passes identical "
           f"to host-driven {res['ts'][0]}/{res['ts'][1]}, default utterances = reference {res['utt'][0]}/{res['utt'][1]}"
           f"{'' if ref else ' (no reference given)'}; undecided {w.ts_undecided - und0}", flush=True)
-    return res["ts"][0] == res["ts"][1] and res["utt"][0] == res["utt"][1]
+    ok = res["ts"][1] > 0 and res["ts"][0] == res["ts"][1] and res["utt"][0] == res["utt"][1]
+    for l in ("ja", "en"):
+        if l in EXPECT and len(cs[l]) != EXPECT[l]:
+            print(f"BAD inter {l}: {len(cs[l])} clips, expected {EXPECT[l]}", flush=True)
+            ok = False
+    return ok
 
 
 # ---- long ------------------------------------------------------------------------------------------------------------
@@ -242,7 +263,7 @@ def long(w):
     if a.out:
         json.dump(dict(file=os.path.basename(a.wav), windows=[{k: v for k, v in r.items() if k != "seg_ids"} for r in rows],
                        seg_ids=[r["seg_ids"] for r in rows]), open(a.out, "w"))
-    ok = not bad
+    ok = not bad and len(rows) > 0
     if a.ref:
         R = json.load(open(a.ref))
         rw = R["windows"]
@@ -307,6 +328,9 @@ def record(w):
             w.transcribe(read(path), fn, language=lang)
             w._decode_ts_host()
     w._ts_host_choice = orig
+    if not recs:
+        print("BAD record: no token recorded", flush=True)
+        return False
     cfg = cur["cfg"]
     z = {k: np.array([r[k] for r in recs]) for k in recs[0]}
     np.savez(a.npz, **z, n_table=w.dec.n_table, eos_idx=cfg.eos, nots_idx=cfg.nots, ts0_idx=cfg.ts0, max_init_ts=cfg.max_init,

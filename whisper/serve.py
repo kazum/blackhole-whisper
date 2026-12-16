@@ -178,6 +178,8 @@ MODEL_ID = "whisper-large-v3-turbo"
 # (fail open, counted in /health utterance_vad.failed_open.timeout)
 UTT_VAD_WAIT_S = 5.0
 IGNORED = ("batch_size", "beam_size")
+FIELD_MAX = 65536             # bytes per form field (other than the file), checked while it is read
+FIELDS_MAX = 64               # form fields (other than the file) per request
 
 
 def log(msg):
@@ -201,7 +203,11 @@ class MemUpload:
     def __init__(self, head):
         self.fd = os.memfd_create("asr-upload", os.MFD_CLOEXEC)
         self.n = 0
-        self.write(head)
+        try:
+            self.write(head)
+        except BaseException:
+            self.close()                                 # (the caller never gets this object: nobody else closes it)
+            raise
 
     def write(self, b):
         # explicit offsets: the helper's copy of the fd shares the file offset (it seeks)
@@ -415,21 +421,33 @@ def _quiet(fut):
 
 
 class PcmMap:
-    """Read-only view of the helper's PCM memfd (float32 16 kHz mono; it grows while the helper decodes)."""
+    """Read-only view of the helper's PCM memfd (float32 16 kHz mono; it grows while the helper decodes). valid: the
+    samples [0, valid) the helper has announced as written (regions, "short", "decoded"); a window beyond them is
+    refused (ValueError), never answered with a shorter array or with samples that were not written."""
 
     def __init__(self, fd):
         self.fd, self.mm, self.a = fd, None, None
+        self.valid = 0
+        self.lock = threading.Lock()                     # close() may run in two threads (a job released twice)
+
+    def set_valid(self, n):
+        self.valid = max(self.valid, int(n))
 
     def window(self, a, b):
+        if not 0 <= a <= b <= self.valid:
+            raise ValueError(f"PCM window [{a}, {b}) outside the valid samples [0, {self.valid})")
         if self.a is None or len(self.a) < b:
             size = os.fstat(self.fd).st_size
             self.mm = mmap.mmap(self.fd, size, prot=mmap.PROT_READ)
             self.a = np.frombuffer(self.mm, np.float32)
+            if len(self.a) < b:
+                raise ValueError(f"PCM window [{a}, {b}) beyond the PCM file ({len(self.a)} samples)")
         return np.array(self.a[a:b])
 
     def close(self):
-        self.a = self.mm = None
-        fd, self.fd = self.fd, None
+        with self.lock:
+            self.a = self.mm = None
+            fd, self.fd = self.fd, None
         if fd is not None:
             try:
                 os.close(fd)
@@ -470,24 +488,38 @@ class LongJob:
         self.spec_reason = None                              # why the helper ended a speculative job
         self.restarted = None                                # (a job that replaced a speculative one: why)
         self.pcm_closed = False
+        self.released = False                                # release() has run (it may be called twice)
         self.fut.add_done_callback(_quiet)
         self.route.add_done_callback(_quiet)
 
     # ---- helper events (reader thread) --------------------------------------------------------------------------
     def on_event(self, ev, fd):
+        try:
+            self._on_event(ev, fd)
+        except Exception as e:  # noqa  (host error while handling the event: this job fails, the server goes on)
+            with self.srv.worker.sched.cv:
+                self.srv.worker.sched.job_error(self, e, f"helper event {ev.get('ev')!r}")
+
+    def _valid(self, n):
+        if self.pcm is not None:
+            self.pcm.set_valid(n)
+
+    def _on_event(self, ev, fd):
         k, sched = ev["ev"], self.srv.worker.sched
         now = time.monotonic()
         if k == "pcm":
-            with sched.cv:
+            with sched.cv:                                   # (release() reads pcm_closed / pcm under the same lock)
                 late = self.pcm_closed
+                if not late:
+                    self.pcm = PcmMap(fd)
             if late:                                         # the request has ended already
                 os.close(fd)
                 return
-            self.pcm = PcmMap(fd)
             self.info = dict(input_rate=ev.get("in_rate"), input_channels=ev.get("in_channels"), codec=ev.get("codec"))
             self.t["pcm"] = now
         elif k == "short":
             self.n, self.t["decoded"] = ev["n"], now
+            self._valid(ev["n"])
             self.decode_s = ev["decode_s"]
             self.loop.call_soon_threadsafe(_resolve, self.route, ("short", ev["n"]), None)
         elif k == "long":
@@ -495,6 +527,7 @@ class LongJob:
             self.loop.call_soon_threadsafe(_resolve, self.route, ("long",), None)
         elif k == "region":
             with sched.cv:
+                self._valid(ev["hi"])
                 sp = ev.get("speech")
                 self.no_speech += sp is None
                 if self.seeker is not None:
@@ -507,6 +540,7 @@ class LongJob:
                 sched.cv.notify_all()
         elif k == "decoded":
             self.n, self.t["decoded"], self.decode_s = ev["n"], ev["t"], ev["decode_s"]
+            self._valid(ev["n"])
             self.info["clipped"] = ev.get("clipped")
         elif k == "done":
             with sched.cv:
@@ -580,12 +614,16 @@ class LongJob:
                 self.finish_if_done()
                 sched.cv.notify_all()
             self.pcm_closed = True
+            first, self.released = not self.released, True
             busy = self.seeker is not None and self.seeker.pending is not None
+            pcm = self.pcm                                   # (set under this lock, or never once pcm_closed is set)
         _resolve(self.route, None, Cancelled())
+        if not first or pcm is None:                         # (closed by the first call, or never handed over)
+            return
         if busy:
-            self.fut.add_done_callback(lambda _: self.pcm is not None and self.pcm.close_later())
-        elif self.pcm is not None:
-            self.pcm.close_later()
+            self.fut.add_done_callback(lambda _: pcm.close_later())
+        else:
+            pcm.close_later()
 
 
 class Sched:
@@ -618,12 +656,45 @@ class Sched:
             lj.t_added = time.monotonic()
             if not lj.finished:
                 self.longs.append(lj)
-                lj.finish_if_done()
+                try:
+                    lj.finish_if_done()
+                except Exception as e:  # noqa  (it may run the seek / recovery logic)
+                    self.job_error(lj, e, "add")
             self.cv.notify_all()
 
     def drop(self, lj):                                       # (under cv)
         if lj in self.longs:
             self.longs.remove(lj)
+
+    def job_error(self, lj, e, where, clear_pending=False):
+        """(under cv; called in an except block) an exception in host work that belongs to one long job (its window's
+        samples, the seek / recovery logic, a helper event): that job fails (HTTP 500), the server goes on.
+        clear_pending: (device worker) the job's window is not on the card any more."""
+        import traceback
+        traceback.print_exc()
+        log(f"ERR long job {lj.id} ({where}): {type(e).__name__}: {str(e)[:300]}; the job fails, the server goes on")
+        if clear_pending and lj.seeker is not None:
+            lj.seeker.pending = None
+        if lj.error is None:
+            lj.error = AudioError(500, f"server error in the long path ({type(e).__name__})")
+        # (before the helper routed the job, the request waits on the route: it gets the error there)
+        lj.loop.call_soon_threadsafe(_resolve, lj.route, None, lj.error)
+        try:
+            lj.finish_if_done()
+        except Exception:  # noqa  (finish_if_done only reads the seeker when the job has no error: not reached)
+            if not lj.finished:
+                lj.finished = True
+                self.drop(lj)
+                lj._resolve()
+        self.cv.notify_all()
+
+    def _ready(self, lj):
+        """lj.ready() (it runs the seek / recovery logic); an exception fails that job only"""
+        try:
+            return lj.ready()
+        except Exception as e:  # noqa
+            self.job_error(lj, e, "ready", clear_pending=True)
+            return False
 
     def next(self):
         """("utt", job) | ("long", lj, (seek, end), others_ready) | None (stop). Blocks."""
@@ -632,7 +703,7 @@ class Sched:
             while True:
                 if self.utt:
                     item = self.utt.popleft()
-                    res = None if item is None else ("utt", item, [lj for lj in self.longs if lj.ready()])
+                    res = None if item is None else ("utt", item, [lj for lj in list(self.longs) if self._ready(lj)])
                     break
                 res = None
                 n = len(self.longs)
@@ -640,12 +711,16 @@ class Sched:
                 for lj in cands:                              # (finish_if_done may remove a job from self.longs)
                     if lj.finished or lj.cancelled or lj.error is not None or lj.seeker is None:
                         continue
-                    w = lj.seeker.next_window()
-                    if w is None:
-                        lj.finish_if_done()
+                    try:
+                        w = lj.seeker.next_window()
+                        if w is None:
+                            lj.finish_if_done()
+                            continue
+                    except Exception as e:  # noqa
+                        self.job_error(lj, e, "next window", clear_pending=True)
                         continue
                     self.rr = self.longs.index(lj) + 1
-                    res = ("long", lj, w, [o for o in self.longs if o is not lj and o.ready()])
+                    res = ("long", lj, w, [o for o in list(self.longs) if o is not lj and self._ready(o)])
                     break
                 if res is not None:
                     break
@@ -693,18 +768,40 @@ class Worker(threading.Thread):
             traceback.print_exc()
             log(f"ERR start-up failed: {type(e).__name__}: {str(e)[:500]}")
             self.srv.from_worker(self.srv.failed, 1)
-        if ok:
-            self.srv.from_worker(self.srv.ready)
-            self._serve()
-        if self.dev is not None:
-            t = time.perf_counter()
-            try:
-                ttnn.close_mesh_device(self.dev)
-                log(f"INFO device closed ({time.perf_counter() - t:.2f} s)")
-            except Exception as e:  # noqa
-                log(f"ERR close_mesh_device: {e}")
-                self.srv.exit_code = 1
-        self.srv.from_worker(self.srv.worker_done)
+        try:
+            if ok:
+                self.srv.from_worker(self.srv.ready)
+                try:
+                    self._serve()
+                except BaseException as e:  # noqa  (anything unexpected in the loop itself: the server stops, exit 1)
+                    try:
+                        self._drop_pending()
+                    finally:
+                        self._fatal(e, None, None)
+        finally:                                          # (also when _fatal itself fails)
+            if self.dev is not None:
+                t = time.perf_counter()
+                try:
+                    ttnn.close_mesh_device(self.dev)
+                    log(f"INFO device closed ({time.perf_counter() - t:.2f} s)")
+                except Exception as e:  # noqa
+                    log(f"ERR close_mesh_device: {e}")
+                    self.srv.exit_code = 1
+            self.srv.from_worker(self.srv.worker_done)
+
+    def _drop_pending(self):
+        """(the loop failed) no window is on the card any more: a job waiting for one can be finished (the shutdown
+        sets its error; one that has an error already is finished here)"""
+        with self.sched.cv:
+            for lj in list(self.sched.longs):
+                if lj.seeker is not None:
+                    lj.seeker.pending = None
+                if lj.error is not None and not lj.finished:
+                    try:
+                        lj.finish_if_done()
+                    except Exception:  # noqa
+                        pass
+            self.sched.cv.notify_all()
 
     def _build(self, ttnn):
         import sram_whisper as SW
@@ -820,27 +917,36 @@ class Worker(threading.Thread):
             else:
                 _, lj, (seek, end), _ = item
                 self.running = 1
-                try:
+                try:                                         # host work of this job (no card call): fails the job only
                     audio = lj.pcm.window(seek, end)
                     if lj.recover:
                         audio = lj.seeker.condition(seek, end, audio)
-                    lj.t.setdefault("first_window", time.monotonic())
-                    ids, stop = lj.ts_window(audio)
-                    tm = dict(self.last_ts, wall_ms=(time.perf_counter() - t1) * 1e3)
                 except Exception as e:  # noqa
                     with self.sched.cv:
-                        lj.seeker.pending = None
-                        lj.error = e
-                        lj.finish_if_done()
-                    self._fatal(e, None, None)
-                    return
-                with self.sched.cv:
-                    lj.seeker.feed(ids, stop, tm)
-                    for k in ("feat_ms", "enc_ms", "ts_ms", "wall_ms"):
-                        lj.card[k] += tm[k]
-                    lj.card["tokens"] += len(ids)
-                    lj.t["last_window"] = time.monotonic()
-                    lj.finish_if_done()
+                        self.sched.job_error(lj, e, "window samples", clear_pending=True)
+                    audio = None
+                if audio is not None:
+                    try:
+                        lj.t.setdefault("first_window", time.monotonic())
+                        ids, stop = lj.ts_window(audio)
+                        tm = dict(self.last_ts, wall_ms=(time.perf_counter() - t1) * 1e3)
+                    except Exception as e:  # noqa  (the card's state is unknown: the server stops)
+                        with self.sched.cv:
+                            lj.seeker.pending = None
+                            lj.error = e
+                            lj.finish_if_done()
+                        self._fatal(e, None, None)
+                        return
+                    with self.sched.cv:
+                        try:
+                            lj.seeker.feed(ids, stop, tm)
+                            for k in ("feat_ms", "enc_ms", "ts_ms", "wall_ms"):
+                                lj.card[k] += tm[k]
+                            lj.card["tokens"] += len(ids)
+                            lj.t["last_window"] = time.monotonic()
+                            lj.finish_if_done()
+                        except Exception as e:  # noqa  (post-processing of this job's window)
+                            self.sched.job_error(lj, e, "window result", clear_pending=True)
                 self.running = 0
             dt = time.perf_counter() - t1
             with self.sched.cv:
@@ -848,14 +954,22 @@ class Worker(threading.Thread):
                     o.wait_others += dt
 
     def _fatal(self, e, loop, fut):
-        import traceback
-        traceback.print_exc()
-        log(f"ERR pipeline: {type(e).__name__}: {str(e)[:500]}; stopping the server")
-        if fut is not None:
-            loop.call_soon_threadsafe(_resolve, fut, None, e)
-        self.srv.exit_code = 1
-        self.srv.from_worker(self.srv.request_stop, "pipeline error")
-        self.running = 0
+        """the card's state is unknown, or the loop itself failed: no new requests from now on (/health 503), every
+        waiting request gets an answer (the loop's shutdown), the device is closed (run()), exit status 1"""
+        try:
+            import traceback
+            traceback.print_exc()
+            log(f"ERR pipeline: {type(e).__name__}: {str(e)[:500]}; stopping the server")
+        finally:                                          # (the stop itself never depends on the logging)
+            self.srv.state = "stopping"
+            self.stop_flag = True
+            self.srv.exit_code = 1
+            self.running = 0
+            try:
+                if fut is not None:
+                    loop.call_soon_threadsafe(_resolve, fut, None, e)
+            finally:
+                self.srv.from_worker(self.srv.fatal_stop, "pipeline error")
 
 
 def _resolve(fut, res, exc):
@@ -954,6 +1068,13 @@ class Server:
         self.worker.stop_flag = True
         self.stop_event.set()
 
+    def fatal_stop(self, why):
+        """(loop) the device worker has stopped on an error: shut down as on SIGTERM (state may already be stopping)"""
+        log(f"INFO {why}: stopping (waiting requests and long jobs get 503)")
+        self.state = "stopping"
+        self.worker.stop_flag = True
+        self.stop_event.set()
+
     def worker_done(self):
         pass
 
@@ -1019,8 +1140,14 @@ class Server:
             return err(e.status, e.reason, "invalid_request_error" if e.status < 500 else "server_error")
 
     def _active_long(self):
-        """long jobs in progress as the limit counts them (speculative jobs not yet kept by their request: no)"""
+        """long jobs in progress as /health shows them (speculative jobs not yet kept by their request: no)"""
         return sum(1 for j in self.long_jobs if not j.finished and not (j.spec and not j.adopted))
+
+    def _busy_long(self, own=None):
+        """long jobs as --max-long-jobs counts them, the same for starting a speculative job and for admitting a
+        request: every unfinished job (speculative or not), except the request's own speculative job (own: it becomes
+        the request's job)"""
+        return sum(1 for j in self.long_jobs if not j.finished and j is not own)
 
     async def transcriptions(self, request):
         ctx = _Req()
@@ -1043,6 +1170,7 @@ class Server:
         if request.content_length is not None and request.content_length > self.limit + 65536:
             return self._fail(t0, 413, f"upload larger than the limit of {a.max_upload_mb:g} MB")
         fields, data, fname = {}, None, None
+        n_fields = 0
         stream = a.stream_upload == "on"
         ctx.why = "upload"
         try:
@@ -1086,10 +1214,23 @@ class Server:
                             self.prep.feed(ctx.spec.id, up.n, end=True)
                     fname = part.filename
                 else:
-                    v = await part.read(decode=True)
-                    if len(v) > 65536:
+                    # bounded while it is read (count, bytes); then decoded as part.read(decode=True) did (aiohttp
+                    # applies Content-Transfer-Encoding only: a form-data part's Content-Encoding is not expanded)
+                    n_fields += 1
+                    if n_fields > FIELDS_MAX:
+                        return self._fail(t0, 400, f"more than {FIELDS_MAX} form fields")
+                    raw = bytearray()
+                    while True:
+                        chunk = await part.read_chunk(8192)
+                        if not chunk:
+                            break
+                        raw += chunk
+                        if len(raw) > FIELD_MAX:
+                            return self._fail(t0, 400, f"form field {part.name!r} too large", param=part.name)
+                    v = part.decode(bytes(raw))
+                    if len(v) > FIELD_MAX:
                         return self._fail(t0, 400, f"form field {part.name!r} too large", param=part.name)
-                    fields.setdefault(part.name, []).append(v.decode("utf-8", "replace").strip())
+                    fields.setdefault(part.name, []).append(bytes(v).decode("utf-8", "replace").strip())
         except Exception as e:  # noqa  (client went away mid-upload, malformed body)
             return self._fail(t0, 400, f"could not read the request body ({type(e).__name__})")
         ctx.why = "request"
@@ -1146,8 +1287,11 @@ class Server:
         if mode == "long":
             return await self._long(request, t0, t0m, t_body, data, fname, lang, fmt, opts, short_s=0.0, ctx=ctx)
         try:
-            audio, dur, in_sr, in_ch = await self.loop.run_in_executor(self.pool, decode_audio, data, a.min_seconds)
+            audio, dur, in_sr, in_ch = await self.loop.run_in_executor(self.pool, decode_audio, data, a.min_seconds,
+                                                                       self._utt_max())
         except AudioError as e:
+            if e.status == 413 and mode == "auto" and a.max_audio_s < MAX_S:     # (longer than every path's limit)
+                return self._fail(t0, 413, f"audio longer than the limit of {a.max_audio_s:.1f} s", lang, param="file")
             if e.status == 413 and mode == "auto":
                 return await self._long(request, t0, t0m, t_body, data, fname, lang, fmt, opts, short_s=0.0, ctx=ctx)
             if e.status == 415 and self.prep is not None and self.prep.alive:
@@ -1156,6 +1300,10 @@ class Server:
                                         utterance_only=(mode == "utterance"), ctx=ctx)
             return self._fail(t0, e.status, str(e), lang, param="file")
         return await self._utterance(t0, t_body, data, fname, lang, fmt, audio, dur, in_sr, in_ch, opts)
+
+    def _utt_max(self):
+        """the utterance path's length limit: 30 s, or --max-audio-s when that is lower"""
+        return min(MAX_S, self.args.max_audio_s)
 
     # ---- speculative long jobs (--stream-upload) ----
     def _spec_opts(self, fields):
@@ -1224,7 +1372,7 @@ class Server:
                 why = "short"
             elif size is None and (up.n - off) / max(rate, 1) <= SPEC_MIN_S:
                 return                                          # (unknown length: decide when more has arrived)
-        if why is None and sum(1 for j in self.long_jobs if not j.finished) >= a.max_long_jobs:
+        if why is None and self._busy_long() >= a.max_long_jobs:
             why = "busy"
         ctx.spec_done = True
         if why is not None:
@@ -1383,8 +1531,11 @@ class Server:
                        input_channels=in_ch, **metrics)
             srv = {k: (round(v, 3) if isinstance(v, float) else v) for k, v in srv.items()}
             srv["vad"] = vinfo
+            temp, cr = m.get("temp", 0.0), m.get("cr", 0.0)
+            if m.get("guard_used") == "ts":                   # the guard's timestamp-mode pass (greedy) gave the text
+                temp, cr = 0.0, LF.compression_ratio(text)
             segs = [dict(id=0, seek=0, start=0.0, end=round(dur, 3), text=text, tokens=ids,
-                         temperature=m.get("temp", 0.0), compression_ratio=round(m.get("cr", 0.0), 3), window=0)]
+                         temperature=temp, compression_ratio=round(cr, 3), window=0)]
             body = dict(task="transcribe", language=LANG_NAME[lang], duration=round(dur, 3), text=text, ids=ids,
                         segments=[] if empty else segs, server=srv)
             resp = web.json_response(body, dumps=lambda o: json.dumps(o, ensure_ascii=False))
@@ -1408,11 +1559,11 @@ class Server:
                 ctx.why = "prep"
             return self._fail(t0, 503, f"the prep helper is not available ({self.prep_state}); long audio cannot be "
                                        "processed", lang, typ="service_unavailable")
-        if not utterance_only and self._active_long() >= a.max_long_jobs:
+        if not utterance_only and self._busy_long(ctx.spec if ctx is not None else None) >= a.max_long_jobs:
             if ctx is not None:
                 ctx.why = "busy"
             return self._fail(t0, 503, "too many long jobs in progress", lang, typ="service_unavailable")
-        max_s = MAX_S if utterance_only else a.max_audio_s
+        max_s = self._utt_max() if utterance_only else a.max_audio_s
         params = dict(vad=opts["vad"], agc=opts["agc"], threshold=opts["threshold"], sequential=opts["sequential"],
                       short_s=short_s, max_s=max_s, min_s=a.min_seconds, verify=a.vad_verify)
         sp = ctx.spec if ctx is not None else None
@@ -1461,9 +1612,11 @@ class Server:
                 return None
             except AudioError as e:
                 if e.status == 413 and utterance_only:
-                    e = AudioError(413, f"audio longer than the limit of {MAX_S:.1f} s for the utterance path (mode=utterance)")
+                    e = AudioError(413, f"audio longer than the limit of {self._utt_max():.1f} s for the utterance path "
+                                        "(mode=utterance)")
                 if not utterance_only and short_s == 0.0:      # (a request routed to the long path)
                     self.long["failed" if e.status >= 500 else "rejected"] += 1
+                self.prep.cancel(lj.id)                        # (harmless if the helper ended it itself)
                 return self._fail(t0, e.status, str(e), lang, param="file" if e.status != 500 else None,
                                   typ="server_error" if e.status >= 500 else "invalid_request_error")
             except ShutdownError:
@@ -1475,8 +1628,8 @@ class Server:
                                              lj.info.get("input_rate"), lj.info.get("input_channels"), opts)
             if utterance_only:
                 self.prep.cancel(lj.id)
-                return self._fail(t0, 413, f"audio longer than the limit of {MAX_S:.1f} s for the utterance path "
-                                           "(mode=utterance)", lang, param="file")
+                return self._fail(t0, 413, f"audio longer than the limit of {self._utt_max():.1f} s for the utterance "
+                                           "path (mode=utterance)", lang, param="file")
             with self.worker.sched.cv:
                 if lj.seeker is None:                          # (a kept speculative job may have its windows)
                     lj.start_windows(self.worker)
@@ -1515,10 +1668,12 @@ class Server:
                 return self._fail(t0, 503, "job cancelled", lang, typ="service_unavailable")
             except AudioError as e:
                 self.long["failed" if e.status >= 500 else "rejected"] += 1
-                return self._fail(t0, e.status, str(e), lang, lj.n and lj.n / SR,
+                self.prep.cancel(lj.id)                        # (a host error: the helper would go on; harmless if
+                return self._fail(t0, e.status, str(e), lang, lj.n and lj.n / SR,     # it ended the job itself)
                                   typ="server_error" if e.status >= 500 else "invalid_request_error")
             except Exception as e:  # noqa
                 self.long["failed"] += 1
+                self.prep.cancel(lj.id)
                 return self._fail(t0, 500, f"pipeline error: {type(e).__name__}", lang, typ="server_error")
             return self._long_response(lj, t0, t_body, fname, lang, fmt, opts)
         finally:
@@ -1539,7 +1694,7 @@ class Server:
             total_s=round(total, 3), upload_parse_s=round(t_body - t0, 3),
             decode_s=round(getattr(lj, "decode_s", 0.0), 3), decoded_at_s=rel("decoded"),
             vad=dict(filter=lj.vad, threshold=lj.params["threshold"], agc=lj.params["agc"],
-                     mode="sequential" if lj.params["sequential"] else "parallel", cpu_s=round(vad_cpu, 3),
+                     mode=("sequential" if lj.params["vad"] else "none") if lj.params["sequential"] else "parallel", cpu_s=round(vad_cpu, 3),
                      agc_cpu_s=vs.get("agc_cpu_s"), silero_cpu_s=vs.get("vad_cpu_s"), silero_rnn_cpu_s=vs.get("rnn_cpu_s"),
                      first_region_at_s=rel("first_region"),
                      last_region_at_s=rel("last_region"), done_at_s=rel("vad_done"), regions=lj.n_regions,

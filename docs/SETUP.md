@@ -118,12 +118,12 @@ Use these for everything; they are what kept the card and the host healthy durin
 - `whisper/tools/dev_batch.sh <seconds> "<command>"` - a device job. Takes the device lock (`.device.lock` in the
   repository root, `TT_DEVICE_LOCK` to change; every checkout and the server that use the same card must name the
   same lock file, or they do not exclude each other), checks the card before and after with `tt_health.py`, resets
-  it with `tt-smi -r 0` when it is not healthy, and runs the command with a time-out inside the container (also
-  when the card is still unhealthy after the reset). Prints `GUARD exit <code>` and `GUARD card healthy after the
-  job`; do not trust a job's output without the second line, and check the first: the script itself exits 0 also
-  after a failed job or a time-out. The command must not contain quotes or pipes: put anything complex into a script.
-  Before the job it kills processes in the container that are older than 3 hours, except PID 1 and the container's
-  own `sleep infinity`, so use it only with a container that runs nothing else that long.
+  it with `tt-smi -r 0` when it is not healthy (and does not run the job if it is still unhealthy), and runs the
+  command with a time-out inside the container. It exits with the job's exit status (124 or 137 after a time-out),
+  and non-zero when the card was unhealthy after the job; the last line is `GUARD OK` or `GUARD FAILED (...)`. The
+  command must not contain quotes or pipes: put anything complex into a script. Before the job it reports processes
+  in the container that are older than 3 hours (except PID 1 and the container's own `sleep infinity`); with
+  `TT_KILL_STALE=1` it kills them, which is meant only for a container that runs nothing but these jobs.
 - `whisper/tools/cjob.sh <seconds> "<command>"` - a host-only job in the container (evaluation, comparisons), with
   the time-out inside the container. A plain `docker exec` keeps running when its client is stopped.
 - `ttrun "<command>"` (repository root) takes the same device lock and runs the command in the container, without
@@ -158,10 +158,13 @@ The check must print `OK` for all thirteen files. Copy them again whenever the s
 
 No audio is shipped. `whisper/fetch_fleurs.py` downloads a FLEURS split from the Hugging Face hub and unpacks it to
 `wav` files plus `meta.json` (file names `f0000.wav` ... in the order of the split, which is what the reference id
-files are keyed by). It downloads the shards `0000`, `0001`, ... of the dataset's parquet branch (not pinned) until
-the first one it cannot get, and does not check the number of clips: its `DONE` line must say 647 English or 650
-Japanese test clips (validation / train: 394 / 2,602 English, 266 / 2,292 Japanese, the line counts of the reference
-id files). `meta.json` is written last, so a directory without it is incomplete.
+files are keyed by). It reads the split's shard list first, downloads every shard from one commit of the dataset's
+parquet branch (printed as `REVISION ...`; the branch is not pinned) and stops with an error unless the number of
+clips equals the line count of the reference id file of the same set (647 English and 650 Japanese test clips;
+validation / train: 394 / 2,602 English, 266 / 2,292 Japanese). `meta.json` is written last, so a directory without
+it is incomplete, and a directory that already holds one is refused: give each run a new directory. If the script
+stops with `no reference id file ...`, the reference files of the step above are not in place: place them rather
+than pass `--expect`.
 
 ```bash
 for s in "test /work/fleurs_en" "validation /work/fleurs_en_dev" "train /work/fleurs_en_train"; do set -- $s
@@ -188,7 +191,8 @@ capture the traces and are excluded from every timing in this repository.
 bash whisper/tools/validate.sh            # stress runs and both FLEURS test sets against the reference ids
 ```
 
-It exits 0 also when a stage failed: read its output as described in the README ("Checking a change").
+It exits 0 only if every stage passed (last line `VALIDATE PASS ...`) and writes each run into a new directory
+`whisper/out/validate/<date>-<time>-<pid>/`.
 
 If a job is killed while a kernel hangs, later jobs can hang in their first program until the card is reset
 (`tt-smi -r 0`, no root needed); `dev_batch.sh` does that by itself.

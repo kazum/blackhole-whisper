@@ -65,9 +65,10 @@ client time including the upload, recovery on:
 | timestamp-mode decoding on the card, per token | 209.2 us (en) / 142.7 us (ja), against 202.1 / 139.5 us for the default loop (both: slope of a fit of pass time over tokens, all test clips; host-driven: 1345 / 621 us) |
 
 Input: anything FFmpeg reads (WAV, FLAC, MP3, M4A / AAC, OGG, WebM, ...), up to 4 hours by default; PCM WAV and Ogg
-Opus are processed while they arrive, mono Ogg Opus is decoded in parallel pieces whose boundaries are checked
-against each other and against the start of a sequential decode (see "Limits and open items"). Output: `json`, `text`, `verbose_json` (segments with times and token ids, timing breakdown), `srt`, `vtt`;
-segments do not overlap in time (`tidy`, on by default).
+Opus are processed while they arrive, mono Ogg Opus is decoded in parallel pieces whose boundaries are checked against
+each other and against the start of a sequential decode, with a checked fallback to sequential decoding (see "Limits
+and open items"). Output: `json`, `text`, `verbose_json` (segments with times and token ids, timing breakdown), `srt`,
+`vtt`; segments do not overlap in time (`tidy`, on by default).
 
 Accuracy on 15-minute files built by `whisper/mk_longtest.py` from FLEURS test clips (gaps, four silences of
 20 - 60 s, random gains of 0 .. -20 dB), error / dropped clips:
@@ -167,7 +168,8 @@ container running (`ttw` in the commands is the default container name; use your
 git submodule update --init      # not needed in a clone made with --recurse-submodules
 cp -r whisper/refdata/vocab whisper/refdata/cer_debug whisper/
 (cd whisper && sha256sum -c refdata/SHA256SUMS)
-# once: the model and a test set (network access to huggingface.co)
+# once: the model and a test set (network access to huggingface.co). Skip the fetch_fleurs.py line if the sets were
+# already fetched (docs/SETUP.md, section 5): a directory that holds a meta.json is refused.
 mkdir -p whisper/out
 docker exec ttw bash -c "cd /tt && python3 /work/fetch_fleurs.py en_us /work/fleurs_en test"
 docker exec ttw python3 -c "from transformers import WhisperForConditionalGeneration, WhisperProcessor as P; \
@@ -186,17 +188,17 @@ the data repository, included as the git submodule `whisper/refdata` ([docs/DATA
 and the tools read the copies in `whisper/vocab/` and `whisper/cer_debug/`, which git ignores. The check must print
 `OK` for all thirteen files; copy them again after the submodule changes.
 
-Check the counts by eye; these scripts do not fail on them. `fetch_fleurs.py` stops at the first shard it cannot
-download and does not check the number of clips: its `DONE` line must say 647 clips (650 for Japanese).
+`fetch_fleurs.py` stops with an error unless it got the whole set (647 English, 650 Japanese test clips).
 `sram_whisper.py` prints an exception as an `ERR` line and exits 0, and it does not touch the output file when it
 fails before opening it (device, kernels, warm-up): trust the output only after the run's `DONE 647 clips` line.
-`cmp_ids.py` compares only the clips that both files contain and exits 0 also when ids differ: its line must read
-`ids identical on 647/647 clips`.
+`cmp_ids.py` exits non-zero unless the output holds exactly the reference's clips, in its order, with identical ids.
 
 Japanese (650 clips): `ja` (`ja_jp` for `fetch_fleurs.py`), `/work/fleurs_ja`, `--keep /work/vocab/keep_ja_100.json`,
 reference `g28_ja.jsonl`. The last line of the run (`DONE ...`) has the medians of every stage. Both languages in one
 process, in the construction order that was validated (Japanese first):
 `... ja /work/fleurs_ja /work/out/mix.jsonl --keep /work/vocab/keep_ja_100.json --lang2 en --keep2 /work/vocab/keep_en_script.json --clips2 /work/fleurs_en`.
+That run ends with `DONE 1297 clips`; compare each language's part with `cmp_ids.py /work/cer_debug/g28_ja.jsonl
+/work/out/mix.jsonl --lang ja` and `g28_en.jsonl ... --lang en`.
 
 ## API server
 
@@ -260,12 +262,11 @@ bash whisper/tools/validate.sh             # stress runs (loop, sampling, redo, 
 bash whisper/tools/validate.sh six         # all six FLEURS sets against the reference ids
 ```
 
-`validate.sh` does not decide by itself: it exits 0 also when a stage failed, and it overwrites its outputs in
-`whisper/out/`, so a run that fails before opening its output leaves the previous file in place. Read its output:
-every pipeline run must print its `DONE` line with the expected number of clips and no `ERR` line, every timestamp
-test `TS_TEST <mode> PASS`, every `CMP` / `CMPL` line must show all clips identical (the comparisons count only the
-clips present in both files, and the sampling run is compared on its greedy ids, not on the sampled ones), and every
-job must be followed by `GUARD card healthy after the job`.
+`validate.sh` exits 0 only if every stage passed: each run of the pipeline must exit 0 within its time-out, print its
+`DONE` line with the expected number of clips and no `ERR` line, and match its reference exactly (same clips, same
+order, identical ids; the sampling run is compared on its sampled ids, the forced-loop run must show the loop escape
+acting); `dev_batch.sh` fails on a non-zero exit, a time-out or a card that is unhealthy after the job. Every run
+writes into a new directory `whisper/out/validate/<date>-<time>-<pid>/`.
 
 ## Limits and open items
 
@@ -287,13 +288,16 @@ job must be followed by `GUARD card healthy after the job`.
 - Upload streaming and Ogg Opus decoding were tested on loopback with a paced client and with files made by libopus
   through PyAV; real network clients and other encoders were not tested. The parallel Opus decoder (the default,
   `--opus-workers 4`) compares 50 packets at each piece boundary: the first boundary against the sequential decoder
-  that decoded the start of the stream, later ones against the neighbouring piece, at 48 kHz. The last piece's end,
-  the conversion to 16 kHz and a divergence inside a piece are not compared with anything. That the samples equal
-  those of sequential decoding (`--stream-upload off --opus-workers 0`) is argued from where FFmpeg's decoder resets
-  its state and was tested on the files named in [docs/SERVER.md](docs/SERVER.md); it is not proven.
+  that decoded the start of the stream, later ones against the neighbouring piece, at 48 kHz; on a fallback to
+  sequential decoding the samples already handed on are checked (CRC-32) and a mismatch fails the job. The samples a
+  piece hands on (up to the last one before a boundary), the last piece's end and the conversion to 16 kHz are not
+  compared with anything (apart from the check on a fallback). That the samples equal those of sequential decoding
+  (`--stream-upload off --opus-workers 0`) is argued from where FFmpeg's decoder resets its state and was tested on
+  the CPU on the files named in [docs/SERVER.md](docs/SERVER.md); it is not proven. `--opus-workers 0` decodes
+  sequentially.
 - The server is meant for a trusted network ([docs/SERVER.md](docs/SERVER.md#limits)): there are no time-outs on
   requests or uploads, some limits are checked only after part of their cost is paid, an audio-prep helper that stops
-  reading its input blocks the whole server, and SRT / WebVTT text is not escaped.
+  reading its input blocks the whole server.
 - One server per host: `serve.sh` of one checkout treats a server or service started from another checkout on
   the same host as its own ([docs/SERVER.md](docs/SERVER.md#limits)).
 - One card, one window at a time: long jobs and short requests share it. Batched decoding was measured but is a
